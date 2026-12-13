@@ -466,6 +466,7 @@ pub fn verify_tree_dates(
 ) -> Result<VerifyOutcome, Box<dyn std::error::Error>> {
     use crate::exif::{folder_date_of, FolderDate};
 
+    hashing.use_share_results(root);
     let files = collect_image_files(root)?;
     let total = files.len();
 

@@ -78,6 +78,9 @@ pub fn scan_trees(
     let mut owners: Vec<usize> = Vec::new();
     let mut paths: Vec<PathBuf> = Vec::new();
     for (index, root) in roots.iter().enumerate() {
+        // A share the NAS has hashed: take its results first, so unchanged
+        // files cost no reads over the network.
+        hashing.use_share_results(root);
         for path in collect_image_files(root)? {
             owners.push(index);
             paths.push(path);

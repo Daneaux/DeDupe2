@@ -25,6 +25,7 @@ pub mod identity;
 pub mod legacy;
 pub mod moves;
 pub mod service;
+pub mod share;
 pub mod store;
 
 pub use digest::Digest;

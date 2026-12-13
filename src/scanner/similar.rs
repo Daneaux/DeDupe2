@@ -359,6 +359,7 @@ fn collect_lossy(
     hashing: &HashService,
     progress: Progress,
 ) -> Result<(usize, Vec<LossyEntry>), Box<dyn std::error::Error>> {
+    hashing.use_share_results(root);
     let files = collect_image_files(root)?;
     let scanned = files.len();
     let lossy: Vec<(PathBuf, u8)> = files

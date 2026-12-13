@@ -238,6 +238,26 @@ impl HashService {
             .expect("one result per path")
     }
 
+    /// The capture date from the in-process readers only (EXIF, CIFF, RAW,
+    /// XMP; never exiftool), for machines without exiftool such as the
+    /// NAS. A date found is stored; "no date" is not, because exiftool
+    /// might still find one later (on the Mac).
+    pub fn capture_date_in_process(&self, path: &Path) -> Result<Option<String>> {
+        let (located, row) = self.observe(path)?;
+        if let Some(stored) = row.capture_date {
+            self.count(true);
+            return Ok(stored);
+        }
+        let Some(date) = crate::exif::embedded_capture_date(&located.path) else {
+            return Ok(None);
+        };
+        let date = date.to_string();
+        self.ensure_unchanged(&located)?;
+        self.store.set_capture_date(row.id, Some(&date))?;
+        self.count(false);
+        Ok(Some(date))
+    }
+
     /// The capture dates embedded in the files, each worked out once per
     /// unchanged file and stored:
     /// 1. the in-process readers (EXIF, CIFF, RAW, XMP), per file, in
