@@ -4,6 +4,11 @@ use std::path::{Path, PathBuf};
 use dedupe2::exif::creation_date;
 use dedupe2::scanner::compare::compare_folders;
 
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
+
 fn sample(rel: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/TestImages")
@@ -44,7 +49,7 @@ fn compare_reports_duplicates_and_originals() {
     write(&b, "b1.jpg", &img_exif);
     write(&b, "b2.heic", &b_only);
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
 
     assert_eq!(cmp.duplicates.len(), 1);
     assert_eq!(names(&cmp.duplicates[0].a), vec!["a1.jpg".to_string()]);
@@ -63,7 +68,7 @@ fn compare_with_no_overlap_reports_all_originals() {
     write(&a, "x.jpg", &sample("jpg-exif-mod/image1.JPG"));
     write(&b, "y.heic", &sample("HEIC-exif-mod/heic1.HEIC"));
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
 
     assert!(cmp.duplicates.is_empty());
     assert_eq!(names(&cmp.a_only), vec!["x.jpg".to_string()]);
@@ -90,8 +95,8 @@ fn render_date_folder_tokens() {
 }
 
 #[test]
-fn copy_originals_copies_only_valid_exif_into_formatted_folders() {
-    use dedupe2::filemover::copy_originals;
+fn copying_originals_takes_only_valid_exif_into_formatted_folders() {
+    use dedupe2::filemover::{transfer_originals, Operation};
 
     let root = tempfile::tempdir().unwrap();
     let candidate = root.path().join("candidate/03-15 hawaii");
@@ -109,8 +114,15 @@ fn copy_originals_copies_only_valid_exif_into_formatted_folders() {
         candidate.join("new2.jpg"),
         candidate.join("noexif.jpg"),
     ];
-    let outcome =
-        copy_originals(&originals, &destination, "YYYY/MM-DD <folder description>").unwrap();
+    let outcome = transfer_originals(
+        &originals,
+        &destination,
+        "YYYY/MM-DD <folder description>",
+        Operation::Copy,
+        &hashing(),
+        &|_, _| {},
+    )
+    .unwrap();
 
     assert_eq!(outcome.copied, 2);
     assert_eq!(outcome.skipped_no_exif, 1);
@@ -140,7 +152,7 @@ fn undecodable_files_are_listed_as_unreadable() {
     )
     .unwrap();
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
 
     // Only candidate-tree (B) files are surfaced as unreadable; the broken
     // file in the destination is ignored.
@@ -152,7 +164,7 @@ fn undecodable_files_are_listed_as_unreadable() {
 
 #[test]
 fn transfer_never_overwrites_preexisting_destination_files() {
-    use dedupe2::filemover::transfer_originals_with_progress;
+    use dedupe2::filemover::transfer_originals;
     use dedupe2::filemover::Operation;
 
     let root = tempfile::tempdir().unwrap();
@@ -168,11 +180,12 @@ fn transfer_never_overwrites_preexisting_destination_files() {
     std::fs::write(candidate.join("new1.jpg"), &img).unwrap();
 
     let originals = vec![candidate.join("new1.jpg")];
-    let outcome = transfer_originals_with_progress(
+    let outcome = transfer_originals(
         &originals,
         &root.path().join("library"),
         "YYYY/MM-DD <folder description>",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     )
     .unwrap();
@@ -237,7 +250,7 @@ fn compare_sets_reports_the_four_numbers() {
     std::fs::write(c.join("c_dup.jpg"), &img).unwrap();
     std::fs::write(c.join("c_and_b.jpg"), &shared_img).unwrap();
 
-    let cmp = compare_sets(&a, &[b.clone(), c.clone()]).unwrap();
+    let cmp = compare_sets(&a, &[b.clone(), c.clone()], &hashing(), &|_, _| {}).unwrap();
 
     // #1 unique to A
     assert_eq!(cmp.a_unique, 1);
@@ -249,14 +262,10 @@ fn compare_sets_reports_the_four_numbers() {
                                         // #4 duplicates between A and B+C
     assert_eq!(cmp.duplicates, 2); // b_dup + c_dup
 
-    // The cached path must produce identical numbers from one scan per tree,
-    // and a repeated call must reuse every hash.
-    use dedupe2::scanner::cache::ScanCache;
-    use dedupe2::scanner::compare::compare_sets_cached;
-    use std::sync::Mutex;
-
-    let cache = Mutex::new(ScanCache::new());
-    let cached = compare_sets_cached(&a, &[b.clone(), c.clone()], &cache, &|_, _| {}).unwrap();
+    // A shared service gives identical numbers from one scan per tree, and
+    // a repeated call reuses every hash.
+    let hashing = hashing();
+    let cached = compare_sets(&a, &[b.clone(), c.clone()], &hashing, &|_, _| {}).unwrap();
     assert_eq!(cached.a_total, cmp.a_total);
     assert_eq!(cached.a_unique, cmp.a_unique);
     assert_eq!(cached.a_unreadable, cmp.a_unreadable);
@@ -270,17 +279,18 @@ fn compare_sets_reports_the_four_numbers() {
         assert_eq!(got.unreadable, expected.unreadable);
     }
 
-    let reused_before = cache.lock().unwrap().stats().reused;
-    compare_sets_cached(&a, &[b, c], &cache, &|_, _| {}).unwrap();
-    let stats = cache.lock().unwrap().stats();
-    assert_eq!(stats.reused - reused_before, 7, "all seven files reused");
-    assert_eq!(stats.computed, 7);
+    let before = hashing.stats();
+    compare_sets(&a, &[b, c], &hashing, &|_, _| {}).unwrap();
+    let delta = hashing.stats().since(&before);
+    assert_eq!(delta.reused, 7, "all seven files reused");
+    assert_eq!(delta.computed, 0);
+    assert_eq!(before.computed, 7);
 }
 
 #[test]
 fn destination_root_ending_with_year_is_not_doubled() {
     use dedupe2::exif::CreationDate;
-    use dedupe2::filemover::{destination_for, transfer_originals_with_progress, Operation};
+    use dedupe2::filemover::{destination_for, transfer_originals, Operation};
 
     let root = tempfile::tempdir().unwrap();
     let candidate = root.path().join("candidate/03-15 hawaii");
@@ -312,11 +322,12 @@ fn destination_root_ending_with_year_is_not_doubled() {
     );
 
     // And the actual transfer lands there.
-    let outcome = transfer_originals_with_progress(
+    let outcome = transfer_originals(
         &[candidate.join("new1.jpg")],
         &destination,
         "YYYY/MM-DD <folder description>",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     )
     .unwrap();
@@ -396,7 +407,7 @@ fn verify_tree_flags_wrong_folder_placements() {
     // UNDATED: no exif, folder does not encode a date.
     std::fs::write(lib.join("misc/noexif.jpg"), fake).unwrap();
 
-    let outcome = verify_tree_dates(&lib).unwrap();
+    let outcome = verify_tree_dates(&lib, &hashing(), &|_, _| {}).unwrap();
 
     assert_eq!(outcome.total, 4);
     assert_eq!(outcome.ok, 1);
@@ -437,7 +448,7 @@ fn rehome_is_safe_copy_verify_then_remove() {
         .to_string()
         .ends_with("2022/08-17/wrong.jpg"));
 
-    let outcome = rehome_verified(&plans, &|_, _| {});
+    let outcome = rehome_verified(&plans, &hashing(), &|_, _| {});
     assert_eq!(outcome.moved, 1);
     assert_eq!(outcome.renamed_on_collision, 1);
     assert_eq!(outcome.failures.len(), 0);
@@ -471,7 +482,7 @@ fn rehome_never_overwrites_case_insensitive_name_collision() {
 
     let mismatches = vec![(incoming.clone(), "2012-09-27".to_string())];
     let plans = plan_rehome(&mismatches, &lib, "YYYY/MM-DD <folder description>");
-    let outcome = rehome_verified(&plans, &|_, _| {});
+    let outcome = rehome_verified(&plans, &hashing(), &|_, _| {});
 
     assert_eq!(outcome.moved, 1);
 
@@ -492,7 +503,7 @@ fn rehome_never_overwrites_case_insensitive_name_collision() {
 #[test]
 fn transfer_uses_carried_dates_without_reextraction() {
     use dedupe2::exif::CreationDate;
-    use dedupe2::filemover::{transfer_dated_with_progress, Operation};
+    use dedupe2::filemover::{transfer_dated, Operation};
 
     let root = tempfile::tempdir().unwrap();
     let candidate = root.path().join("candidate/09-27");
@@ -512,11 +523,12 @@ fn transfer_uses_carried_dates_without_reextraction() {
         CreationDate::DateCreated("2010-05-30 06:59:32".into()),
     )];
 
-    let outcome = transfer_dated_with_progress(
+    let outcome = transfer_dated(
         &carried,
         &root.path().join("library"),
         "YYYY/MM-DD <folder description>",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     )
     .unwrap();
@@ -533,7 +545,7 @@ fn transfer_uses_carried_dates_without_reextraction() {
 #[test]
 fn transfer_falls_back_to_extraction_for_files_without_carried_dates() {
     use dedupe2::exif::CreationDate;
-    use dedupe2::filemover::{transfer_dated_with_progress, Operation};
+    use dedupe2::filemover::{transfer_dated, Operation};
 
     let root = tempfile::tempdir().unwrap();
     let candidate = root.path().join("candidate");
@@ -552,11 +564,12 @@ fn transfer_falls_back_to_extraction_for_files_without_carried_dates() {
         CreationDate::DateCreated("2013-07-07".into()),
     )];
 
-    let outcome = transfer_dated_with_progress(
+    let outcome = transfer_dated(
         &dated,
         &root.path().join("library"),
         "YYYY/MM-DD <folder description>",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     )
     .unwrap();
@@ -576,7 +589,7 @@ fn transfer_falls_back_to_extraction_for_files_without_carried_dates() {
 #[test]
 fn description_tokens_survive_date_substitution() {
     use dedupe2::exif::CreationDate;
-    use dedupe2::filemover::{destination_for, transfer_dated_with_progress, Operation};
+    use dedupe2::filemover::{destination_for, transfer_dated, Operation};
 
     let root = tempfile::tempdir().unwrap();
 
@@ -601,11 +614,12 @@ fn description_tokens_survive_date_substitution() {
     );
 
     // And the actual transfer lands there too.
-    let outcome = transfer_dated_with_progress(
+    let outcome = transfer_dated(
         &[(candidate.join("x.jpg"), date)],
         &root.path().join("library"),
         "YYYY/MM-DD <folder description>",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     )
     .unwrap();
@@ -647,17 +661,21 @@ fn deep_scan_treats_videos_differing_past_the_64kb_head_as_false_positives() {
     fs::write(&b_path, synthetic_mp4(&b_payload)).unwrap();
 
     // The two differ only past the first 64kb, so a header scan pairs them.
-    use dedupe2::image_reader::hash_image_data_status;
+    let probe = hashing();
     assert_eq!(
-        hash_image_data_status(&a_path, 64 * 1024).0,
-        hash_image_data_status(&b_path, 64 * 1024).0,
+        probe.shallow(&a_path).unwrap().record,
+        probe.shallow(&b_path).unwrap().record,
         "fixture should share the 64kb head hash"
     );
 
-    let outcome = deep_scan_pairs(&[DupPair {
-        a: a_path,
-        b: b_path,
-    }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair {
+            a: a_path,
+            b: b_path,
+        }],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(outcome.checked, 1);
     assert_eq!(
         outcome.kept, 0,
@@ -679,10 +697,14 @@ fn deep_scan_keeps_videos_with_identical_content() {
     fs::write(&a_path, &movie).unwrap();
     fs::write(&b_path, &movie).unwrap();
 
-    let outcome = deep_scan_pairs(&[DupPair {
-        a: a_path,
-        b: b_path,
-    }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair {
+            a: a_path,
+            b: b_path,
+        }],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(outcome.kept, 1);
     assert!(outcome.removed.is_empty());
 }
@@ -707,10 +729,14 @@ fn deep_scan_keeps_photos_identical_except_metadata() {
     bytes[flip] ^= 0x01;
     write(root.path(), "b.jpg", &bytes);
 
-    let outcome = deep_scan_pairs(&[DupPair {
-        a: a_path,
-        b: b_path,
-    }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair {
+            a: a_path,
+            b: b_path,
+        }],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(
         outcome.kept, 1,
         "metadata-only differences must stay duplicates"
@@ -735,7 +761,7 @@ fn cross_format_pairs_are_never_grouped_as_duplicates() {
     write(&a, "photo.jpg", &jpg);
     write(&b, "photo.png", &png);
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
     assert!(
         cmp.duplicates.is_empty(),
         "JPEG and PNG of the same photo must NOT pair: found {:?}",
@@ -755,7 +781,7 @@ fn raw_and_jpg_sidecars_are_never_grouped_as_duplicates() {
     write(&a, "shot.CR2", &sample("canon-raw/CRW_6542.CRW"));
     write(&b, "shot.jpg", &sample("jpg-exif-mod/image1.JPG"));
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
     assert!(
         cmp.duplicates.is_empty(),
         "RAW and JPEG sidecars must NOT pair: found {:?}",
@@ -777,7 +803,7 @@ fn deep_scan_confirms_byte_identical_duplicates_in_cross_product_groups() {
     write(&b, "y1.jpg", &img);
     write(&b, "y2.jpg", &img);
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
     assert_eq!(cmp.duplicates.len(), 1);
     let group = &cmp.duplicates[0];
     assert_eq!(group.a.len(), 2);
@@ -795,7 +821,7 @@ fn deep_scan_confirms_byte_identical_duplicates_in_cross_product_groups() {
         .collect();
     assert_eq!(pairs.len(), 4);
 
-    let outcome = deep_scan_pairs(&pairs);
+    let outcome = deep_scan_pairs(&pairs, &hashing(), &|_, _| {});
     assert_eq!(
         outcome.kept, 4,
         "byte-identical cross pairs must all be confirmed"
@@ -814,10 +840,14 @@ fn deep_scan_confirms_byte_identical_raw_pairs() {
     write(&a, "shot.rw2", &raw);
     write(&b, "shot-copy.rw2", &raw);
 
-    let outcome = deep_scan_pairs(&[DupPair {
-        a: a.join("shot.rw2"),
-        b: b.join("shot-copy.rw2"),
-    }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair {
+            a: a.join("shot.rw2"),
+            b: b.join("shot-copy.rw2"),
+        }],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(outcome.kept, 1);
     assert!(outcome.removed.is_empty());
 }
@@ -832,7 +862,7 @@ fn deep_scan_confirms_byte_identical_raw_pairs() {
 #[test]
 #[ignore]
 fn fixed_0857_pair_shallow_then_full_hash_confirmed() {
-    use dedupe2::image_reader::{hash_all_bytes, hash_image_data_all, hash_image_data_status};
+    use dedupe2::hashing::Proof;
     use dedupe2::scanner::compare::{deep_scan_pairs, DupPair};
 
     let a = std::path::Path::new(
@@ -846,26 +876,42 @@ fn fixed_0857_pair_shallow_then_full_hash_confirmed() {
         return;
     }
 
+    let hashing = hashing();
+
     // Layer 1: shallow 64kb image-data hash — what paired them in the UI.
-    let (sha, sa_ok) = hash_image_data_status(a, 64 * 1024);
-    let (shb, sb_ok) = hash_image_data_status(b, 64 * 1024);
-    assert!(sa_ok && sb_ok, "both must decode ({sa_ok}, {sb_ok})");
-    assert_eq!(sha, shb, "shallow hashes must be the reason they paired");
+    let (sa, sb) = (
+        hashing.shallow(a).unwrap().record,
+        hashing.shallow(b).unwrap().record,
+    );
+    assert!(
+        sa.decoded && sb.decoded,
+        "both must decode ({sa:?}, {sb:?})"
+    );
+    assert_eq!(
+        sa.hash, sb.hash,
+        "shallow hashes must be the reason they paired"
+    );
 
-    // Layer 2: full byte hash.
-    let ha = hash_all_bytes(a).unwrap();
-    let hb = hash_all_bytes(b).unwrap();
-    assert_eq!(ha, hb, "files must be byte-identical");
+    // Layers 2 and 3: full byte and full image-data (mdat payload) digests.
+    let (fa, fb) = (hashing.full(a).unwrap(), hashing.full(b).unwrap());
+    assert_eq!(
+        fa.content.bytes, fb.content.bytes,
+        "files must be byte-identical"
+    );
+    assert_eq!(
+        fa.content.image_data, fb.content.image_data,
+        "full video payloads must be identical"
+    );
+    assert_eq!(hashing.prove(&fa, &fb).unwrap(), Proof::Same);
 
-    // Layer 3: full image-data (complete mdat payload) hash.
-    let ma = hash_image_data_all(a).unwrap();
-    let mb = hash_image_data_all(b).unwrap();
-    assert_eq!(ma, mb, "full video payloads must be identical");
-
-    let outcome = deep_scan_pairs(&[DupPair {
-        a: a.to_path_buf(),
-        b: b.to_path_buf(),
-    }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair {
+            a: a.to_path_buf(),
+            b: b.to_path_buf(),
+        }],
+        &hashing,
+        &|_, _| {},
+    );
     assert_eq!(outcome.kept, 1, "confirmed duplicates: {outcome:?}");
     assert!(outcome.removed.is_empty(), "removed: {outcome:?}");
 }
@@ -897,7 +943,7 @@ fn deep_scan_reports_no_false_positives_or_originals_when_every_b_matches_some_a
     write(&b, "b2.mp4", &v2);
 
     // Shallow scan buckets all four together (their 64kb heads are equal).
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
     assert_eq!(cmp.duplicates.len(), 1);
     let group = &cmp.duplicates[0];
     assert_eq!(group.a.len(), 2);
@@ -916,7 +962,7 @@ fn deep_scan_reports_no_false_positives_or_originals_when_every_b_matches_some_a
         .collect();
     assert_eq!(pairs.len(), 4);
 
-    let outcome = deep_scan_pairs(&pairs);
+    let outcome = deep_scan_pairs(&pairs, &hashing(), &|_, _| {});
     // (a1,b1) and (a2,b2) confirmed; (a1,b2)/(a2,b1) are shallow-only links.
     assert_eq!(outcome.kept, 2, "{outcome:?}");
     assert!(
@@ -946,16 +992,20 @@ fn deep_scan_keeps_false_positive_when_b_matches_no_a_at_all() {
     fs::write(&a2, head_shared_video(b"BBBB-different-content")).unwrap();
     fs::write(&b1, head_shared_video(b"CCCC-third-content")).unwrap();
 
-    let outcome = deep_scan_pairs(&[
-        DupPair {
-            a: a1.clone(),
-            b: b1.clone(),
-        },
-        DupPair {
-            a: a2.clone(),
-            b: b1.clone(),
-        },
-    ]);
+    let outcome = deep_scan_pairs(
+        &[
+            DupPair {
+                a: a1.clone(),
+                b: b1.clone(),
+            },
+            DupPair {
+                a: a2.clone(),
+                b: b1.clone(),
+            },
+        ],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(outcome.kept, 0);
     assert_eq!(
         outcome.removed.len(),
@@ -990,7 +1040,11 @@ fn deep_scan_keeps_false_positive_rows_for_b_matching_nothing_even_with_confirme
     fs::write(&b1, head_shared_video(b"AAAA-actual-content")).unwrap();
     fs::write(&b2, head_shared_video(b"CCCC-third-content")).unwrap();
 
-    let outcome = deep_scan_pairs(&[DupPair { a: a1, b: b1 }, DupPair { a: a2, b: b2 }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair { a: a1, b: b1 }, DupPair { a: a2, b: b2 }],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(outcome.kept, 1, "{outcome:?}");
     assert_eq!(outcome.removed.len(), 1, "{outcome:?}");
     assert_eq!(
@@ -1029,7 +1083,7 @@ fn mts_files_are_scanned_compared_and_deep_scanned() {
     write(&b, "clip.mts", &synthesize_m2ts(&content, 500_000));
 
     // Shallow scan: found as duplicates despite different packet timestamps.
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
     assert_eq!(cmp.duplicates.len(), 1, "mts must participate in compare");
     assert!(
         cmp.unreadable.is_empty(),
@@ -1037,10 +1091,14 @@ fn mts_files_are_scanned_compared_and_deep_scanned() {
     );
 
     let group = &cmp.duplicates[0];
-    let outcome = deep_scan_pairs(&[DupPair {
-        a: group.a[0].clone(),
-        b: group.b[0].clone(),
-    }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair {
+            a: group.a[0].clone(),
+            b: group.b[0].clone(),
+        }],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(
         outcome.kept, 1,
         "timestamp-only differences stay duplicates"
@@ -1061,7 +1119,7 @@ fn mislabeled_jpeg_named_mov_still_pairs_with_its_jpg_twin() {
     write(&a, "photo.jpg", &jpeg);
     write(&b, "photo.mov", &jpeg);
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
     assert_eq!(
         cmp.duplicates.len(),
         1,
@@ -1097,16 +1155,20 @@ fn avi_copies_pair_across_trees_despite_metadata_differences() {
         &synthesize_avi(&content, b"2007:01:01 00:00:00"),
     );
 
-    let cmp = compare_folders(&a, &b).unwrap();
+    let cmp = compare_folders(&a, &b, &hashing(), &|_, _| {}).unwrap();
     assert_eq!(cmp.duplicates.len(), 1, "avi must pair: {cmp:?}");
     assert!(cmp.unreadable.is_empty());
 
     use dedupe2::scanner::compare::{deep_scan_pairs, DupPair};
     let group = &cmp.duplicates[0];
-    let outcome = deep_scan_pairs(&[DupPair {
-        a: group.a[0].clone(),
-        b: group.b[0].clone(),
-    }]);
+    let outcome = deep_scan_pairs(
+        &[DupPair {
+            a: group.a[0].clone(),
+            b: group.b[0].clone(),
+        }],
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(
         outcome.kept, 1,
         "movi-identical avi pair must stay confirmed: {outcome:?}"
@@ -1140,10 +1202,8 @@ fn synthesize_avi(movi: &[u8], idit: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn cached_compare_matches_uncached_and_reuses_hashes() {
-    use dedupe2::scanner::cache::ScanCache;
-    use dedupe2::scanner::compare::compare_folders_cached;
-    use std::sync::Mutex;
+fn a_second_compare_reuses_every_result_and_reads_nothing() {
+    use dedupe2::scanner::compare::{deep_scan_pairs, DupPair};
 
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
@@ -1152,24 +1212,42 @@ fn cached_compare_matches_uncached_and_reuses_hashes() {
     write(a.path(), "only-a.jpg", b"unique-a");
     write(b.path(), "b.jpg", &img);
     write(b.path(), "only-b.jpg", b"unique-b");
+    let pairs = [DupPair {
+        a: a.path().join("a.jpg"),
+        b: b.path().join("b.jpg"),
+    }];
 
-    let plain = compare_folders(a.path(), b.path()).unwrap();
-    let cache = Mutex::new(ScanCache::new());
-    let cached = compare_folders_cached(a.path(), b.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let first = compare_folders(a.path(), b.path(), &hashing, &|_, _| {}).unwrap();
+    let deep = deep_scan_pairs(&pairs, &hashing, &|_, _| {});
+    assert_eq!(first.duplicates.len(), 1);
+    assert_eq!(first.a, a.path());
+    assert_eq!(first.b, b.path());
+    assert_eq!(deep.kept, 1);
 
-    assert_eq!(cached.duplicates.len(), plain.duplicates.len());
-    assert_eq!(cached.a_only, plain.a_only);
-    assert_eq!(cached.b_only, plain.b_only);
-    assert_eq!(cached.unreadable, plain.unreadable);
-    assert_eq!(cached.a, a.path());
-    assert_eq!(cached.b, b.path());
+    // Same trees, unchanged files: every answer comes from the database.
+    let before = hashing.stats();
+    let again = compare_folders(a.path(), b.path(), &hashing, &|_, _| {}).unwrap();
+    let deep_again = deep_scan_pairs(&pairs, &hashing, &|_, _| {});
+    let delta = hashing.stats().since(&before);
+    assert_eq!(again.duplicates.len(), first.duplicates.len());
+    assert_eq!(again.a_only, first.a_only);
+    assert_eq!(again.b_only, first.b_only);
+    assert_eq!(again.unreadable, first.unreadable);
+    assert_eq!(deep_again.kept, 1);
+    assert_eq!(delta.computed, 0, "nothing is read again");
+    assert_eq!(
+        delta.reused,
+        4 + 2,
+        "four shallow and two full results reused"
+    );
 
-    let before = cache.lock().unwrap().stats();
-    let again = compare_folders_cached(a.path(), b.path(), &cache, &|_, _| {}).unwrap();
-    let after = cache.lock().unwrap().stats();
-    assert_eq!(again.duplicates.len(), plain.duplicates.len());
-    assert_eq!(after.reused - before.reused, 4, "all four files reused");
-    assert_eq!(after.computed, before.computed);
+    // A file that changes is read again, and only that one.
+    write(b.path(), "only-b.jpg", b"unique-b, edited");
+    let before = hashing.stats();
+    compare_folders(a.path(), b.path(), &hashing, &|_, _| {}).unwrap();
+    let delta = hashing.stats().since(&before);
+    assert_eq!((delta.reused, delta.computed), (3, 1));
 }
 
 #[test]

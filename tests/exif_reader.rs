@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use dedupe2::exif::{
-    creation_date, creation_dates_batch, pick_exiftool_date, resolve, CreationDate,
-};
+use dedupe2::exif::{creation_date, pick_exiftool_date, resolve, CreationDate};
+
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
 
 fn test_image(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -332,7 +335,7 @@ fn reads_iptc_date_through_exiftool_binary() {
     std::fs::write(&path, &v).unwrap();
 
     // The exiftool path is only reachable through the batched resolver.
-    let dates = creation_dates_batch(std::slice::from_ref(&path), &|_, _| {});
+    let dates = hashing().creation_dates(std::slice::from_ref(&path), &|_, _| {});
     assert_eq!(dates[0], CreationDate::DateCreated("2011-11-05".into()));
 }
 
@@ -355,7 +358,7 @@ fn batch_resolves_xmp_files_and_folder_proxies_the_rest() {
     let undated_path = event.join("shot.bin");
     std::fs::write(&undated_path, b"no dates here").unwrap();
 
-    let dates = creation_dates_batch(&[xmp_path.clone(), undated_path.clone()], &|_, _| {});
+    let dates = hashing().creation_dates(&[xmp_path.clone(), undated_path.clone()], &|_, _| {});
     assert_eq!(
         dates[0],
         CreationDate::DateCreated("2012-01-02 03:04:05".into())
@@ -423,7 +426,7 @@ fn exiftool_batch_maps_multiple_files_in_one_run() {
     std::fs::write(&p3, b"bytes only").unwrap();
 
     let paths = vec![p1.clone(), p2.clone(), p3.clone()];
-    let dates = creation_dates_batch(&paths, &|_, _| {});
+    let dates = hashing().creation_dates(&paths, &|_, _| {});
 
     assert_eq!(dates[0], CreationDate::DateCreated("2011-01-01".into()));
     assert_eq!(dates[1], CreationDate::DateCreated("2014-12-31".into()));
@@ -479,10 +482,10 @@ fn reads_avchd_mts_date_via_exiftool() {
         return;
     }
 
-    let (_, decoded) = dedupe2::image_reader::hash_image_data_status(path, 64 * 1024);
+    let decoded = hashing().shallow(path).unwrap().record.decoded;
     assert!(decoded, "mts must decode for scan/compare");
 
-    let dates = creation_dates_batch(&[path.to_path_buf()], &|_, _| {});
+    let dates = hashing().creation_dates(&[path.to_path_buf()], &|_, _| {});
     assert_eq!(
         dates[0],
         CreationDate::DateCreated("2010-09-28 12:54:38".into())
@@ -490,7 +493,7 @@ fn reads_avchd_mts_date_via_exiftool() {
 }
 
 #[test]
-fn creation_dates_batch_reports_progress_for_every_file() {
+fn creation_dates_report_progress_for_every_file() {
     use std::sync::Mutex;
 
     let root = tempfile::tempdir().unwrap();
@@ -503,7 +506,7 @@ fn creation_dates_batch_reports_progress_for_every_file() {
 
     let ticks: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     let totals: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    let dates = creation_dates_batch(&paths, &|done, total| {
+    let dates = hashing().creation_dates(&paths, &|done, total| {
         ticks.lock().unwrap().push(done);
         totals.lock().unwrap().push(total);
     });
@@ -546,10 +549,10 @@ fn reads_real_avi_date_via_exiftool() {
     if !path.exists() {
         return;
     }
-    let (_, decoded) = dedupe2::image_reader::hash_image_data_status(path, 64 * 1024);
+    let decoded = hashing().shallow(path).unwrap().record.decoded;
     assert!(decoded, "avi must decode for scan/compare");
 
-    let dates = creation_dates_batch(&[path.to_path_buf()], &|_, _| {});
+    let dates = hashing().creation_dates(&[path.to_path_buf()], &|_, _| {});
     assert_eq!(
         dates[0],
         CreationDate::DateCreated("2006-07-15 10:49:34".into())

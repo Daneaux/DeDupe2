@@ -2,13 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::dates::{destination_for, extract_event, parse_date};
+use super::journal::{op_for, Journal};
 use super::naming::{file_name, NameRegistry};
-use super::safe_fs::relocate_file;
 use super::{FileMoverError, Operation, Progress};
 use crate::exif::CreationDate;
+use crate::hashing::extract::ShallowRecord;
+use crate::hashing::moves::MoveOp;
+use crate::hashing::HashService;
 use crate::image_reader::collect_image_files;
-use crate::scanner::compare::{deep_scan_pairs_with_progress, DupPair};
-use crate::scanner::scan::hash_image_data_parallel;
+use crate::scanner::compare::{deep_scan_pairs, DupPair};
 
 /// `files` are `(source, capture date)` pairs: scanning deliberately does
 /// not extract dates, so callers that organize by date resolve them in a
@@ -18,7 +20,9 @@ pub fn organize_by_date(
     dst_root: &Path,
     source_name: &str,
     op: Operation,
+    hashing: &HashService,
 ) -> Result<(), FileMoverError> {
+    let journal = Journal::new(hashing, "organize-by-date");
     let event = extract_event(source_name);
     let mut names = NameRegistry::new();
 
@@ -39,7 +43,13 @@ pub fn organize_by_date(
         let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let unique = names.claim(&folder, filename);
         let target = folder.join(unique);
-        relocate_file(path, &target, op)?;
+        journal.place(
+            path,
+            &target,
+            op_for(op, MoveOp::Transfer),
+            None,
+            "organize by date",
+        )?;
     }
 
     Ok(())
@@ -64,11 +74,12 @@ pub struct OrganizeOutcome {
 /// deep-verified automatically (full content), and only confirmed duplicates
 /// are rejected from the move. Everything else is moved copy-verified in the
 /// usual collision-safe way, with failures left in place.
-pub fn organize_into_destination_with_progress(
+pub fn organize_into_destination(
     dated: &[(PathBuf, CreationDate)],
     destination_root: &Path,
     format: &str,
     op: Operation,
+    hashing: &HashService,
     progress: Progress,
 ) -> OrganizeOutcome {
     let mut outcome = OrganizeOutcome {
@@ -98,7 +109,7 @@ pub fn organize_into_destination_with_progress(
 
     // 2. Shallow hash every source file (one pass).
     let sources: Vec<PathBuf> = dated.iter().map(|(p, _)| p.clone()).collect();
-    let source_hashes = hash_image_data_parallel(&sources, 64 * 1024, progress);
+    let source_hashes = shallow_keys(hashing, &sources, progress);
 
     // 3. For each target folder that exists, shallow-hash its files and form
     // source <-> existing candidate pairs on equal 64kb hashes.
@@ -115,13 +126,18 @@ pub fn organize_into_destination_with_progress(
         if existing.is_empty() {
             continue;
         }
-        let existing_hashes = hash_image_data_parallel(&existing, 64 * 1024, progress);
-        let mut by_hash: HashMap<u64, &PathBuf> = HashMap::new();
+        let existing_hashes = shallow_keys(hashing, &existing, progress);
+        let mut by_hash: HashMap<ShallowRecord, &PathBuf> = HashMap::new();
         for (hash, path) in existing_hashes.iter().zip(&existing) {
-            by_hash.entry(hash.hash).or_insert(path);
+            if let Some(hash) = hash {
+                by_hash.entry(*hash).or_insert(path);
+            }
         }
         for &i in idxs {
-            if let Some(existing_path) = by_hash.get(&source_hashes[i].hash) {
+            let Some(hash) = &source_hashes[i] else {
+                continue;
+            };
+            if let Some(existing_path) = by_hash.get(hash) {
                 let source = dated[i].0.clone();
                 pairs.push(DupPair {
                     a: (*existing_path).clone(),
@@ -136,7 +152,7 @@ pub fn organize_into_destination_with_progress(
     // are rejected; shallow-only matches still move.
     let mut rejected: HashSet<PathBuf> = HashSet::new();
     if !pairs.is_empty() {
-        let scan = deep_scan_pairs_with_progress(&pairs, progress);
+        let scan = deep_scan_pairs(&pairs, hashing, progress);
         for source in &scan.confirmed_b {
             if rejected.insert(source.clone()) {
                 if let Some(existing) = pair_match.get(source) {
@@ -149,6 +165,7 @@ pub fn organize_into_destination_with_progress(
     }
 
     // 5. Move the rest, collision-safe, collecting failures per file.
+    let journal = Journal::new(hashing, "organize");
     let mut names = NameRegistry::new();
     let total = dated.len();
     for (i, (path, _)) in dated.iter().enumerate() {
@@ -165,7 +182,13 @@ pub fn organize_into_destination_with_progress(
             .unwrap_or_else(|| destination_root.to_path_buf());
         let final_target = dir.join(names.claim(&dir, &file_name(path)));
 
-        if let Err(e) = relocate_file(path, &final_target, op) {
+        if let Err(e) = journal.place(
+            path,
+            &final_target,
+            op_for(op, MoveOp::Transfer),
+            None,
+            "organize into the destination tree",
+        ) {
             outcome.failures.push((path.clone(), e.to_string()));
         } else {
             outcome.moved += 1;
@@ -173,4 +196,18 @@ pub fn organize_into_destination_with_progress(
     }
 
     outcome
+}
+
+/// Shallow records in input order; `None` for a file that can't be read
+/// (it never matches anything).
+fn shallow_keys(
+    hashing: &HashService,
+    paths: &[PathBuf],
+    progress: Progress,
+) -> Vec<Option<ShallowRecord>> {
+    hashing
+        .shallow_batch(paths, progress)
+        .into_iter()
+        .map(|shallow| shallow.ok().map(|s| s.record))
+        .collect()
 }

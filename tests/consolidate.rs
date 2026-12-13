@@ -3,6 +3,11 @@ use std::path::Path;
 
 use dedupe2::filemover::consolidate_events;
 
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
+
 fn sample(rel: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/TestImages")
@@ -53,7 +58,7 @@ fn consolidate_merges_same_date_folders_and_dedupes() {
     write(&year, "01-01 Hawaii/b.jpg", &img_exif); // duplicate of a.jpg
     write(&year, "01-01 Hawaii/d.heic", &heic); // unique
 
-    let out = consolidate_events(&year, Some(&purgatory)).unwrap();
+    let out = consolidate_events(&year, Some(&purgatory), &hashing(), &|_, _| {}).unwrap();
 
     assert_eq!(out.folded_groups, 1);
     assert_eq!(out.purged_files, 1);
@@ -86,7 +91,7 @@ fn consolidate_defaults_purgatory_next_to_year() {
     write(&year, "01-01/a.jpg", &img);
     write(&year, "01-01 Hawaii/b.jpg", &img_exif);
 
-    consolidate_events(&year, None).unwrap();
+    consolidate_events(&year, None, &hashing(), &|_, _| {}).unwrap();
 
     // Default purgatory is a sibling named "<year>-purgatory".
     let default = root.path().join("2008-purgatory");
@@ -101,7 +106,7 @@ fn consolidate_leaves_single_folders_untouched() {
     let img = sample("jpg-exif-mod/image1.JPG");
     write(&year, "03-14 Birthday/only.jpg", &img);
 
-    let out = consolidate_events(&year, None).unwrap();
+    let out = consolidate_events(&year, None, &hashing(), &|_, _| {}).unwrap();
 
     assert_eq!(out.folded_groups, 0);
     assert!(year.join("03-14 Birthday/only.jpg").exists());

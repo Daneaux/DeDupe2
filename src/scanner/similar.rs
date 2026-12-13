@@ -1,8 +1,8 @@
 //! Near-duplicate finder: same picture, different pixels — scaled-down or
 //! recompressed copies of lossy images (jpg with jpg, heic with heic).
 //!
-//! Files are perceptual-hashed (through the scan cache, so the work is only
-//! done once) and grouped by Hamming distance, with one extra gate: pHash
+//! Files are perceptual-hashed (through the hashing service, so the decode
+//! is only done once per unchanged file) and grouped by Hamming distance, with one extra gate: pHash
 //! works on luminance structure, so a black-and-white copy hashes identically
 //! to its color original. A mean-chroma comparison keeps achromatic and
 //! chromatic versions of a picture apart. Each group is then reduced to a
@@ -12,16 +12,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use rayon::prelude::*;
 
+use crate::hashing::extract::ShallowRecord;
+use crate::hashing::service::Full;
+use crate::hashing::{HashService, Proof};
 use crate::image_reader::{
     collect_image_files, distance, lossy_kind, Phash, DHASH_SIMILAR_MAX_DISTANCE,
     SIMILAR_MAX_DISTANCE,
-};
-use crate::scanner::cache::{
-    full_content_cached, perceptual_cached, shallow_hashes_cached, ScanCache,
 };
 use crate::Progress;
 
@@ -47,9 +46,9 @@ pub struct SimilarGroup {
     pub candidates: Vec<SimilarCandidate>,
 }
 
-/// An exact duplicate found before the similarity pass: identical content
-/// (shallow 64kb hash equal, confirmed with the full content hash). `keeper`
-/// is the copy to keep, `path` the extra copy.
+/// An exact duplicate found before the similarity pass: the same picture
+/// (shallow 64kb hash equal, proven by the hashing service from both files'
+/// full results). `keeper` is the copy to keep, `path` the extra copy.
 #[derive(Debug, Clone)]
 pub struct ExactDuplicate {
     pub keeper: PathBuf,
@@ -71,68 +70,48 @@ pub struct SimilarOutcome {
     pub removable: Vec<PathBuf>,
 }
 
-/// Find near-duplicate groups under `root`, phashes served from the cache.
-pub fn find_similar_with_progress(
+/// Find near-duplicate groups under `root`; perceptual data and exact
+/// proofs come from the hashing service.
+pub fn find_similar(
     root: &Path,
-    cache: &Mutex<ScanCache>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<SimilarOutcome, Box<dyn std::error::Error>> {
-    let files = collect_image_files(root)?;
-    let scanned = files.len();
-
-    // Only lossy same-kind families get compared, with their kind kept so
-    // jpg never unions with heic.
-    let lossy: Vec<(usize, PathBuf, u8)> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(i, path)| lossy_kind(path).map(|kind| (i, path.clone(), kind)))
-        .collect();
-    let total = lossy.len();
-    let done = AtomicUsize::new(0);
-
-    let entries: Vec<LossyEntry> = lossy
-        .par_iter()
-        .filter_map(|(_, path, kind)| {
-            let perceptual = perceptual_cached(cache, path);
-            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            progress(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            perceptual.map(|(phash, chroma, dhash)| LossyEntry {
-                path: path.clone(),
-                kind: *kind,
-                phash,
-                chroma,
-                dhash,
-                bytes,
-            })
-        })
-        .collect();
+    let (scanned, entries) = collect_lossy(root, hashing, progress)?;
     let lossy_hashed = entries.len();
 
-    // Exact duplicates first (shallow 64kb hash, confirmed with the full
-    // content hash): they are not "similar", they are the same file. The
+    // Exact duplicates first (shallow 64kb hash, proven from the full
+    // results): they are not "similar", they are the same picture. The
     // extra copies are excluded from similarity analysis.
     let mut exact_duplicates: Vec<ExactDuplicate> = Vec::new();
     let mut excluded: HashSet<usize> = HashSet::new();
     {
         let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
-        let shallow = shallow_hashes_cached(cache, &paths, 64 * 1024, &|_, _| {});
-        let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (i, (hash, decoded)) in shallow.iter().enumerate() {
-            if *decoded {
-                buckets.entry(*hash).or_default().push(i);
+        let shallow = decoded_shallow(hashing, &paths);
+        let mut buckets: HashMap<ShallowRecord, Vec<usize>> = HashMap::new();
+        for (i, record) in shallow.iter().enumerate() {
+            if let Some(record) = record {
+                buckets.entry(*record).or_default().push(i);
             }
         }
         for members in buckets.into_values() {
             if members.len() < 2 {
                 continue;
             }
-            let mut by_content: HashMap<u64, Vec<usize>> = HashMap::new();
+            let mut clusters: Vec<(Full, Vec<usize>)> = Vec::new();
             for &i in &members {
-                if let Ok(hash) = full_content_cached(cache, &entries[i].path) {
-                    by_content.entry(hash).or_default().push(i);
+                let Ok(full) = hashing.full(&entries[i].path) else {
+                    continue; // can't be proven: stays in the similarity pass
+                };
+                match clusters
+                    .iter_mut()
+                    .find(|(first, _)| matches!(hashing.prove(first, &full), Ok(Proof::Same)))
+                {
+                    Some((_, ids)) => ids.push(i),
+                    None => clusters.push((full, vec![i])),
                 }
             }
-            for mut ids in by_content.into_values() {
+            for (_, mut ids) in clusters {
                 if ids.len() < 2 {
                     continue;
                 }
@@ -357,9 +336,27 @@ fn chroma_compatible(a: Option<u8>, b: Option<u8>) -> bool {
     true
 }
 
+/// Shallow records of decoded files, in order; `None` for undecodable or
+/// unreadable ones (they are never exact duplicates here).
+fn decoded_shallow(hashing: &HashService, paths: &[PathBuf]) -> Vec<Option<ShallowRecord>> {
+    hashing
+        .shallow_batch(paths, &|_, _| {})
+        .into_iter()
+        .map(|shallow| {
+            shallow
+                .ok()
+                .map(|s| s.record)
+                .filter(|record| record.decoded)
+        })
+        .collect()
+}
+
+/// Every lossy same-kind file under `root` with its perceptual data (kind
+/// kept so jpg never unions with heic); files that can't be decoded are
+/// left out. Returns the number of media files scanned too.
 fn collect_lossy(
     root: &Path,
-    cache: &Mutex<ScanCache>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<(usize, Vec<LossyEntry>), Box<dyn std::error::Error>> {
     let files = collect_image_files(root)?;
@@ -374,15 +371,15 @@ fn collect_lossy(
     let entries: Vec<LossyEntry> = lossy
         .par_iter()
         .filter_map(|(path, kind)| {
-            let perceptual = perceptual_cached(cache, path);
+            let decoded = hashing.decoded(path).ok().flatten();
             let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             progress(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            perceptual.map(|(phash, chroma, dhash)| LossyEntry {
+            decoded.map(|d| LossyEntry {
                 path: path.clone(),
                 kind: *kind,
-                phash,
-                chroma,
-                dhash,
+                phash: d.phash,
+                chroma: d.chroma,
+                dhash: d.dhash,
                 bytes,
             })
         })
@@ -394,43 +391,39 @@ fn collect_lossy(
 /// kind, phash distance within the threshold) is reported with the verdict
 /// of which side is the better copy. `removable_b` holds the B files that
 /// are the worse copy and safe to purge.
-pub fn find_similar_between_with_progress(
+pub fn find_similar_between(
     a_root: &Path,
     b_root: &Path,
-    cache: &Mutex<ScanCache>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<SimilarCompareOutcome, Box<dyn std::error::Error>> {
-    let (scanned_a, a_entries) = collect_lossy(a_root, cache, progress)?;
-    let (scanned_b, b_entries) = collect_lossy(b_root, cache, progress)?;
+    let (scanned_a, a_entries) = collect_lossy(a_root, hashing, progress)?;
+    let (scanned_b, b_entries) = collect_lossy(b_root, hashing, progress)?;
 
     // Exact duplicates first: shallow 64kb hash match between the trees,
-    // confirmed with the full content hash (cache-backed). Those B files are
-    // the same file as an A copy, not "similar", and skip the similarity
-    // analysis entirely.
+    // proven from the full results. Those B files are the same picture as
+    // an A copy, not "similar", and skip the similarity analysis entirely.
     let mut exact_duplicates: Vec<ExactDuplicate> = Vec::new();
     let mut duplicate_b: HashSet<usize> = HashSet::new();
     {
         let a_paths: Vec<PathBuf> = a_entries.iter().map(|e| e.path.clone()).collect();
         let b_paths: Vec<PathBuf> = b_entries.iter().map(|e| e.path.clone()).collect();
-        let a_shallow = shallow_hashes_cached(cache, &a_paths, 64 * 1024, &|_, _| {});
-        let b_shallow = shallow_hashes_cached(cache, &b_paths, 64 * 1024, &|_, _| {});
-        let mut a_by_hash: HashMap<u64, usize> = HashMap::new();
-        for (i, (hash, decoded)) in a_shallow.iter().enumerate() {
-            if *decoded {
-                a_by_hash.entry(*hash).or_insert(i);
+        let a_shallow = decoded_shallow(hashing, &a_paths);
+        let b_shallow = decoded_shallow(hashing, &b_paths);
+        let mut a_by_hash: HashMap<ShallowRecord, usize> = HashMap::new();
+        for (i, record) in a_shallow.iter().enumerate() {
+            if let Some(record) = record {
+                a_by_hash.entry(*record).or_insert(i);
             }
         }
-        for (j, (hash, decoded)) in b_shallow.iter().enumerate() {
-            if !*decoded {
-                continue;
-            }
-            let Some(&i) = a_by_hash.get(hash) else {
+        for (j, record) in b_shallow.iter().enumerate() {
+            let Some(&i) = record.as_ref().and_then(|r| a_by_hash.get(r)) else {
                 continue;
             };
-            let content_a = full_content_cached(cache, &a_entries[i].path);
-            let content_b = full_content_cached(cache, &b_entries[j].path);
+            let content_a = hashing.full(&a_entries[i].path);
+            let content_b = hashing.full(&b_entries[j].path);
             if let (Ok(content_a), Ok(content_b)) = (content_a, content_b) {
-                if content_a == content_b {
+                if matches!(hashing.prove(&content_a, &content_b), Ok(Proof::Same)) {
                     duplicate_b.insert(j);
                     exact_duplicates.push(ExactDuplicate {
                         keeper: a_entries[i].path.clone(),

@@ -5,6 +5,11 @@ use dedupe2::filemover::{
     find_duplicates, merge_dirs, organize_by_date, relocate_tree, DuplicateStrategy, Operation,
 };
 
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
+
 fn dated(path: PathBuf, date: CreationDate) -> (PathBuf, CreationDate) {
     (path, date)
 }
@@ -20,7 +25,7 @@ fn relocate_tree_skips_empty_dirs() {
     std::fs::write(src.path().join("sub/b.txt"), "b").unwrap();
 
     let out = dst.path().join("out");
-    relocate_tree(src.path(), &out, Operation::Copy).unwrap();
+    relocate_tree(src.path(), &out, Operation::Copy, &hashing()).unwrap();
 
     assert!(out.join("a.txt").exists());
     assert!(out.join("sub/b.txt").exists());
@@ -40,7 +45,14 @@ fn organize_by_date_builds_event_structure() {
         CreationDate::DateCreated("2023:03:15 14:30:00".into()),
     )];
 
-    organize_by_date(&files, dst.path(), "jan hawaii wedding", Operation::Copy).unwrap();
+    organize_by_date(
+        &files,
+        dst.path(),
+        "jan hawaii wedding",
+        Operation::Copy,
+        &hashing(),
+    )
+    .unwrap();
 
     assert!(dst
         .path()
@@ -58,7 +70,7 @@ fn organize_by_date_unknown_goes_to_unknown() {
 
     let files = vec![dated(photo.clone(), CreationDate::Unknown)];
 
-    organize_by_date(&files, dst.path(), "", Operation::Copy).unwrap();
+    organize_by_date(&files, dst.path(), "", Operation::Copy, &hashing()).unwrap();
 
     assert!(dst.path().join("unknown/photo.jpg").exists());
 }
@@ -80,6 +92,7 @@ fn merge_keeps_one_copy_and_shortest_name() {
         dst.path(),
         Operation::Copy,
         DuplicateStrategy::ExactHash,
+        &hashing(),
     )
     .unwrap();
 
@@ -105,7 +118,7 @@ fn find_duplicates_exact_hash_groups_identical_content() {
     std::fs::write(&b, "same").unwrap();
     std::fs::write(&c, "different").unwrap();
 
-    let dupes = find_duplicates(&[a, b, c], DuplicateStrategy::ExactHash).unwrap();
+    let dupes = find_duplicates(&[a, b, c], DuplicateStrategy::ExactHash, &hashing()).unwrap();
 
     assert_eq!(dupes.len(), 1);
     assert_eq!(dupes[0].len(), 2);
@@ -118,17 +131,17 @@ fn image_data_strategy_ignores_exif_but_exact_does_not() {
     let b = manifest.join("tests/TestImages/HEIC-exif-mod/heic1-copy.HEIC");
     let paths = vec![a, b];
 
-    let image = find_duplicates(&paths, DuplicateStrategy::ImageData).unwrap();
+    let image = find_duplicates(&paths, DuplicateStrategy::ImageData, &hashing()).unwrap();
     assert_eq!(image.len(), 1);
     assert_eq!(image[0].len(), 2);
 
-    let exact = find_duplicates(&paths, DuplicateStrategy::ExactHash).unwrap();
+    let exact = find_duplicates(&paths, DuplicateStrategy::ExactHash, &hashing()).unwrap();
     assert!(exact.is_empty());
 }
 
 #[test]
 fn purgatory_move_preserves_tree_structure_and_prunes_empty_dirs() {
-    use dedupe2::filemover::move_to_purgatory_with_progress;
+    use dedupe2::filemover::move_to_purgatory;
 
     let src = tempfile::tempdir().unwrap();
     let purg = tempfile::tempdir().unwrap();
@@ -145,8 +158,13 @@ fn purgatory_move_preserves_tree_structure_and_prunes_empty_dirs() {
     std::fs::write(&b, b"content-b").unwrap();
     std::fs::write(&keep, b"keep-me").unwrap();
 
-    let outcome =
-        move_to_purgatory_with_progress(&[a.clone(), b.clone()], root, purg.path(), &|_, _| {});
+    let outcome = move_to_purgatory(
+        &[a.clone(), b.clone()],
+        root,
+        purg.path(),
+        &hashing(),
+        &|_, _| {},
+    );
 
     assert_eq!(outcome.planned, 2);
     assert_eq!(outcome.moved, 2, "failures: {:?}", outcome.failures);
@@ -178,7 +196,7 @@ fn purgatory_move_preserves_tree_structure_and_prunes_empty_dirs() {
 
 #[test]
 fn purgatory_move_renames_collisions_and_never_overwrites() {
-    use dedupe2::filemover::move_to_purgatory_with_progress;
+    use dedupe2::filemover::move_to_purgatory;
 
     let src = tempfile::tempdir().unwrap();
     let purg = tempfile::tempdir().unwrap();
@@ -193,10 +211,11 @@ fn purgatory_move_renames_collisions_and_never_overwrites() {
     std::fs::create_dir_all(purg.path().join("ev")).unwrap();
     std::fs::write(purg.path().join("ev/IMG_0500.JPG"), b"old bytes").unwrap();
 
-    let outcome = move_to_purgatory_with_progress(
+    let outcome = move_to_purgatory(
         std::slice::from_ref(&src_file),
         root,
         purg.path(),
+        &hashing(),
         &|_, _| {},
     );
 
@@ -216,7 +235,7 @@ fn purgatory_move_renames_collisions_and_never_overwrites() {
 
 #[test]
 fn purgatory_move_reports_failures_and_leaves_sources_in_place() {
-    use dedupe2::filemover::move_to_purgatory_with_progress;
+    use dedupe2::filemover::move_to_purgatory;
 
     let src = tempfile::tempdir().unwrap();
     let purg = tempfile::tempdir().unwrap();
@@ -230,10 +249,11 @@ fn purgatory_move_reports_failures_and_leaves_sources_in_place() {
     let outside = other.path().join("outside.jpg");
     std::fs::write(&outside, b"outside").unwrap();
 
-    let outcome = move_to_purgatory_with_progress(
+    let outcome = move_to_purgatory(
         &[ok_file.clone(), missing.clone(), outside.clone()],
         root,
         purg.path(),
+        &hashing(),
         &|_, _| {},
     );
 
@@ -252,7 +272,7 @@ fn purgatory_move_reports_failures_and_leaves_sources_in_place() {
 
 #[test]
 fn organize_rejects_confirmed_duplicates_and_moves_the_rest() {
-    use dedupe2::filemover::{organize_into_destination_with_progress, Operation};
+    use dedupe2::filemover::{organize_into_destination, Operation};
 
     let root = tempfile::tempdir().unwrap();
     let src = root.path().join("src/2005");
@@ -283,11 +303,12 @@ fn organize_rejects_confirmed_duplicates_and_moves_the_rest() {
             CreationDate::DateCreated("2005-01-10 11:00:00".into()),
         ),
     ];
-    let outcome = organize_into_destination_with_progress(
+    let outcome = organize_into_destination(
         &dated,
         &dest,
         "YYYY/MM-DD",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -304,7 +325,7 @@ fn organize_rejects_confirmed_duplicates_and_moves_the_rest() {
 
 #[test]
 fn organize_deep_scan_stops_shallow_lookalikes() {
-    use dedupe2::filemover::{organize_into_destination_with_progress, Operation};
+    use dedupe2::filemover::{organize_into_destination, Operation};
 
     let boxed = |tag: &[u8; 4], payload: &[u8]| {
         let mut v = ((payload.len() as u32) + 8).to_be_bytes().to_vec();
@@ -339,11 +360,12 @@ fn organize_deep_scan_stops_shallow_lookalikes() {
         source.clone(),
         CreationDate::DateCreated("2005-01-10".into()),
     )];
-    let outcome = organize_into_destination_with_progress(
+    let outcome = organize_into_destination(
         &dated,
         &dest,
         "YYYY/MM-DD",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -357,7 +379,7 @@ fn organize_deep_scan_stops_shallow_lookalikes() {
 
 #[test]
 fn organize_skips_files_without_dates() {
-    use dedupe2::filemover::{organize_into_destination_with_progress, Operation};
+    use dedupe2::filemover::{organize_into_destination, Operation};
 
     let root = tempfile::tempdir().unwrap();
     let src = root.path().join("src");
@@ -368,11 +390,12 @@ fn organize_skips_files_without_dates() {
     std::fs::write(&undated, b"no date").unwrap();
 
     let dated = vec![(undated.clone(), CreationDate::Unknown)];
-    let outcome = organize_into_destination_with_progress(
+    let outcome = organize_into_destination(
         &dated,
         &dest,
         "YYYY/MM-DD",
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -384,7 +407,7 @@ fn organize_skips_files_without_dates() {
 
 #[test]
 fn table_transfer_copies_verifies_and_moves_flat() {
-    use dedupe2::filemover::{transfer_files_with_progress, Operation};
+    use dedupe2::filemover::{transfer_files, Operation};
 
     let root = tempfile::tempdir().unwrap();
     let one = root.path().join("one");
@@ -402,8 +425,13 @@ fn table_transfer_copies_verifies_and_moves_flat() {
     std::fs::write(dest.join("photo.jpg"), b"already-here").unwrap();
 
     // Copy: flat destination, collision renamed, sources intact.
-    let outcome =
-        transfer_files_with_progress(&[a.clone(), b.clone()], &dest, Operation::Copy, &|_, _| {});
+    let outcome = transfer_files(
+        &[a.clone(), b.clone()],
+        &dest,
+        Operation::Copy,
+        &hashing(),
+        &|_, _| {},
+    );
     assert_eq!(outcome.planned, 2);
     assert_eq!(outcome.moved, 2, "{outcome:?}");
     assert_eq!(outcome.renamed_on_collision, 2);
@@ -424,10 +452,11 @@ fn table_transfer_copies_verifies_and_moves_flat() {
 
     // Move: verified then removed.
     let dest2 = root.path().join("export2");
-    let outcome = transfer_files_with_progress(
+    let outcome = transfer_files(
         std::slice::from_ref(&a),
         &dest2,
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     );
     assert_eq!(outcome.moved, 1, "{outcome:?}");
@@ -438,10 +467,11 @@ fn table_transfer_copies_verifies_and_moves_flat() {
     );
 
     // Missing sources are reported and nothing else is affected.
-    let outcome = transfer_files_with_progress(
+    let outcome = transfer_files(
         &[root.path().join("gone.jpg"), b.clone()],
         &dest2,
         Operation::Copy,
+        &hashing(),
         &|_, _| {},
     );
     assert_eq!(outcome.moved, 1);

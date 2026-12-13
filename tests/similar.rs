@@ -1,7 +1,11 @@
 use std::path::Path;
 
-use dedupe2::scanner::cache::{lock, ScanCache};
-use dedupe2::scanner::similar::find_similar_with_progress;
+use dedupe2::scanner::similar::find_similar;
+
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
 
 fn sample(rel: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -40,8 +44,8 @@ fn similar_groups_keep_the_largest_copy_and_flag_smaller_ones() {
         .save(&png)
         .expect("png written");
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
 
     assert_eq!(outcome.groups.len(), 1, "{outcome:?}");
     let group = &outcome.groups[0];
@@ -67,20 +71,20 @@ fn similar_groups_keep_the_largest_copy_and_flag_smaller_ones() {
 }
 
 #[test]
-fn similar_scan_reuses_cached_phashes() {
+fn similar_scan_reuses_stored_perceptual_data() {
     let root = tempfile::tempdir().unwrap();
     let original = sample("jpg-exif-mod/image1.JPG");
     std::fs::copy(&original, root.path().join("a.jpg")).unwrap();
     write_scaled(&original, &root.path().join("b.jpg"), 0.5, 80);
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let first = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let first = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
     assert_eq!(first.groups.len(), 1);
 
-    // Second pass: phashes all come from the cache.
-    let before = lock(&cache).stats();
-    let second = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
-    let after = lock(&cache).stats();
+    // Second pass: perceptual data all comes from the database.
+    let before = hashing.stats();
+    let second = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
+    let after = hashing.stats();
     assert_eq!(second.groups.len(), 1);
     assert!(
         after.computed == before.computed,
@@ -89,7 +93,12 @@ fn similar_scan_reuses_cached_phashes() {
         after.computed
     );
     assert!(after.reused > before.reused);
-    assert!(lock(&cache).branch_coverage(root.path()).phash >= 2);
+    let folder = hashing.identity().name(root.path()).unwrap();
+    let coverage = hashing
+        .store()
+        .coverage(&folder.volume, &folder.rel_path)
+        .unwrap();
+    assert!(coverage.decoded >= 2, "{coverage:?}");
 }
 
 #[test]
@@ -104,8 +113,8 @@ fn upscaled_copies_are_still_discovered_as_one_group() {
     write_scaled(&original, &up, 2.0, 80);
     write_scaled(&original, &down, 0.5, 80);
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
 
     // Both the upscaled and the downscaled copy are recognized as the same
     // picture: one group holding all three files.
@@ -158,8 +167,8 @@ fn size_first_keeper_beats_a_more_pixels_upscale() {
     let up = root.path().join("upscaled-1.15x.jpg");
     write_scaled(&original, &up, 1.15, 75);
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
 
     assert_eq!(outcome.groups.len(), 1, "{outcome:?}");
     let group = &outcome.groups[0];
@@ -190,8 +199,8 @@ fn tiny_downscale_is_a_plain_removal_candidate() {
     let tiny = root.path().join("tiny.jpg");
     write_scaled(&original, &tiny, 0.1, 60);
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
 
     assert_eq!(outcome.groups.len(), 1, "{outcome:?}");
     let group = &outcome.groups[0];
@@ -216,8 +225,8 @@ fn same_size_recompression_keeps_the_higher_quality_copy() {
     write_scaled(&source, &high, 1.0, 95);
     write_scaled(&source, &low, 1.0, 40);
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
 
     assert_eq!(outcome.groups.len(), 1, "{outcome:?}");
     let group = &outcome.groups[0];
@@ -234,7 +243,7 @@ fn same_size_recompression_keeps_the_higher_quality_copy() {
 
 #[test]
 fn cross_tree_compare_flags_only_worse_b_copies() {
-    use dedupe2::scanner::similar::find_similar_between_with_progress;
+    use dedupe2::scanner::similar::find_similar_between;
 
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("library");
@@ -271,8 +280,8 @@ fn cross_tree_compare_flags_only_worse_b_copies() {
         .save_with_format(&unrelated_b, image::ImageFormat::Jpeg)
         .unwrap();
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_between_with_progress(&a, &b, &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar_between(&a, &b, &hashing, &|_, _| {}).unwrap();
 
     // The exact copy is eliminated as a duplicate before similarity; the
     // downscale and the upscale remain as similar matches against the A
@@ -310,8 +319,8 @@ fn exact_duplicates_are_eliminated_before_similarity_in_self_mode() {
     std::fs::copy(&original, &b).unwrap();
     write_scaled(&original, &scaled, 0.5, 80);
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
 
     // Two identical copies: one stays, the other is an exact duplicate.
     assert_eq!(outcome.exact_duplicates.len(), 1, "{outcome:?}");
@@ -337,7 +346,7 @@ fn exact_duplicates_are_eliminated_before_similarity_in_self_mode() {
 
 #[test]
 fn cross_tree_compare_never_flags_a_better_b_copy() {
-    use dedupe2::scanner::similar::find_similar_between_with_progress;
+    use dedupe2::scanner::similar::find_similar_between;
 
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("library");
@@ -352,8 +361,8 @@ fn cross_tree_compare_never_flags_a_better_b_copy() {
     let keeper = b.join("original.jpg");
     std::fs::copy(&original, &keeper).unwrap();
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_between_with_progress(&a, &b, &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar_between(&a, &b, &hashing, &|_, _| {}).unwrap();
 
     assert_eq!(outcome.matches.len(), 1, "{outcome:?}");
     let m = &outcome.matches[0];
@@ -364,7 +373,7 @@ fn cross_tree_compare_never_flags_a_better_b_copy() {
 
 #[test]
 fn swap_moves_worse_a_to_purgatory_and_better_b_into_a() {
-    use dedupe2::filemover::swap_better_copies_with_progress;
+    use dedupe2::filemover::swap_better_copies;
 
     let root = tempfile::tempdir().unwrap();
     let a_root = root.path().join("library");
@@ -382,11 +391,12 @@ fn swap_moves_worse_a_to_purgatory_and_better_b_into_a() {
     let worse_bytes = std::fs::read(&a_worse).unwrap();
     assert_ne!(worse_bytes, better_bytes);
 
-    let outcome = swap_better_copies_with_progress(
+    let outcome = swap_better_copies(
         &[(a_worse.clone(), b_better.clone())],
         &a_root,
         &b_root,
         &purgatory,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -408,7 +418,7 @@ fn swap_moves_worse_a_to_purgatory_and_better_b_into_a() {
 
 #[test]
 fn swap_failure_leaves_everything_recoverable() {
-    use dedupe2::filemover::swap_better_copies_with_progress;
+    use dedupe2::filemover::swap_better_copies;
 
     let root = tempfile::tempdir().unwrap();
     let a_root = root.path().join("library");
@@ -422,11 +432,12 @@ fn swap_failure_leaves_everything_recoverable() {
     write_scaled(&original, &a_worse, 0.5, 80);
     let missing_b = b_root.join("gone.jpg"); // does not exist
 
-    let outcome = swap_better_copies_with_progress(
+    let outcome = swap_better_copies(
         &[(a_worse.clone(), missing_b.clone())],
         &a_root,
         &b_root,
         &purgatory,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -467,8 +478,8 @@ fn black_and_white_copy_is_not_similar_to_its_color_original() {
     );
     assert_eq!(dist, 0, "pHash alone sees them as identical");
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
 
     assert_eq!(outcome.groups.len(), 1, "{outcome:?}");
     let group = &outcome.groups[0];
@@ -487,7 +498,7 @@ fn black_and_white_copy_is_not_similar_to_its_color_original() {
 
 #[test]
 fn cross_tree_compare_ignores_black_and_white_counterparts() {
-    use dedupe2::scanner::similar::find_similar_between_with_progress;
+    use dedupe2::scanner::similar::find_similar_between;
 
     let root = tempfile::tempdir().unwrap();
     let a_root = root.path().join("library");
@@ -505,8 +516,8 @@ fn cross_tree_compare_ignores_black_and_white_counterparts() {
         .save_with_format(&b_gray, image::ImageFormat::Jpeg)
         .unwrap();
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_between_with_progress(&a_root, &b_root, &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar_between(&a_root, &b_root, &hashing, &|_, _| {}).unwrap();
     assert!(
         outcome.matches.is_empty(),
         "color vs black-and-white is not a match: {outcome:?}"
@@ -521,7 +532,7 @@ fn cross_tree_compare_ignores_black_and_white_counterparts() {
 #[test]
 #[ignore]
 fn known_false_pair_is_not_similar() {
-    use dedupe2::scanner::similar::find_similar_between_with_progress;
+    use dedupe2::scanner::similar::find_similar_between;
 
     let a_file = std::path::Path::new("/Users/dannydalal/4tbext/AllPhotos/2017/05-12/IMG_0173.JPG");
     let b_file = std::path::Path::new(
@@ -540,8 +551,8 @@ fn known_false_pair_is_not_similar() {
     std::fs::copy(a_file, a_dir.join("IMG_0173.JPG")).unwrap();
     std::fs::copy(b_file, b_dir.join("IMG_2536.JPG")).unwrap();
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_between_with_progress(&a_dir, &b_dir, &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar_between(&a_dir, &b_dir, &hashing, &|_, _| {}).unwrap();
     assert!(
         outcome.matches.is_empty(),
         "different photos must not be similar: {outcome:?}"
@@ -551,7 +562,7 @@ fn known_false_pair_is_not_similar() {
 
 #[test]
 fn similar_decisions_keep_both_purge_both_and_take_bigger() {
-    use dedupe2::filemover::{apply_similar_decisions_with_progress, SimilarDecision};
+    use dedupe2::filemover::{apply_similar_decisions, SimilarDecision};
 
     let root = tempfile::tempdir().unwrap();
     let a_root = root.path().join("library");
@@ -593,12 +604,13 @@ fn similar_decisions_keep_both_purge_both_and_take_bigger() {
         (a_small.clone(), b_big.clone(), SimilarDecision::TakeBigger),
         (a_big.clone(), b_small.clone(), SimilarDecision::TakeBigger),
     ];
-    let outcome = apply_similar_decisions_with_progress(
+    let outcome = apply_similar_decisions(
         &decisions,
         &a_root,
         &b_root,
         &purgatory,
         "YYYY/MM-DD",
+        &hashing(),
         &|_, _| {},
     );
 
@@ -650,8 +662,8 @@ fn similarity_groups_keep_the_largest_copy_and_distances_are_symmetric() {
     write_scaled(&original, &root.path().join("half.jpg"), 0.5, 85);
     write_scaled(&original, &root.path().join("third.jpg"), 0.34, 70);
 
-    let cache = std::sync::Mutex::new(ScanCache::new());
-    let outcome = find_similar_with_progress(root.path(), &cache, &|_, _| {}).unwrap();
+    let hashing = hashing();
+    let outcome = find_similar(root.path(), &hashing, &|_, _| {}).unwrap();
     let group = &outcome.groups[0];
 
     assert!(

@@ -3,12 +3,23 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
+use super::journal::{op_for, Journal};
 use super::naming::NameRegistry;
-use super::safe_fs::relocate_file;
 use super::{DuplicateStrategy, FileMoverError, Operation};
-use crate::image_reader::{hash_all_bytes, hash_image_data, ReadLimit};
+use crate::hashing::extract::ShallowRecord;
+use crate::hashing::moves::MoveOp;
+use crate::hashing::service::Full;
+use crate::hashing::{HashService, Proof};
 
-pub fn relocate_tree(src: &Path, dst: &Path, op: Operation) -> Result<(), FileMoverError> {
+/// Move or copy every file under `src` to the same relative path under
+/// `dst` (journaled transfers). Stops at the first failure.
+pub fn relocate_tree(
+    src: &Path,
+    dst: &Path,
+    op: Operation,
+    hashing: &HashService,
+) -> Result<(), FileMoverError> {
+    let journal = Journal::new(hashing, "relocate-tree");
     for entry in WalkDir::new(src) {
         let entry = entry?;
         if !entry.file_type().is_file() {
@@ -19,39 +30,99 @@ pub fn relocate_tree(src: &Path, dst: &Path, op: Operation) -> Result<(), FileMo
             .strip_prefix(src)
             .map_err(|e| FileMoverError::Other(e.to_string()))?;
         let target = dst.join(rel);
-        relocate_file(entry.path(), &target, op)?;
+        journal.place(
+            entry.path(),
+            &target,
+            op_for(op, MoveOp::Transfer),
+            None,
+            "relocate tree",
+        )?;
     }
     Ok(())
 }
 
+/// Groups (of two or more) of files with the same content: the shallow
+/// hash nominates, the full results confirm. [`DuplicateStrategy::ExactHash`]
+/// requires identical bytes; [`DuplicateStrategy::ImageData`] identical
+/// image data ([`HashService::prove`]). A file that can't be read is an
+/// error.
 pub fn find_duplicates(
     paths: &[PathBuf],
     strategy: DuplicateStrategy,
+    hashing: &HashService,
 ) -> Result<Vec<Vec<PathBuf>>, FileMoverError> {
-    let mut groups: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let read_error = |path: &Path, e: crate::hashing::ServiceError| {
+        FileMoverError::Other(format!("{}: {e}", path.display()))
+    };
+    let mut buckets: HashMap<ShallowRecord, Vec<&PathBuf>> = HashMap::new();
     for path in paths {
-        let hash = hash_for_strategy(path, strategy)?;
-        groups.entry(hash).or_default().push(path.clone());
+        let shallow = hashing.shallow(path).map_err(|e| read_error(path, e))?;
+        buckets.entry(shallow.record).or_default().push(path);
     }
 
-    Ok(groups
-        .into_values()
-        .filter(|group| group.len() >= 2)
-        .collect())
+    let mut groups = Vec::new();
+    for bucket in buckets.into_values().filter(|b| b.len() >= 2) {
+        let mut clusters: Vec<(Full, Vec<PathBuf>)> = Vec::new();
+        for path in bucket {
+            let full = hashing.full(path).map_err(|e| read_error(path, e))?;
+            let mut home = None;
+            for (i, (first, _)) in clusters.iter().enumerate() {
+                if same_content(hashing, strategy, first, &full)? {
+                    home = Some(i);
+                    break;
+                }
+            }
+            match home {
+                Some(i) => clusters[i].1.push(path.clone()),
+                None => clusters.push((full, vec![path.clone()])),
+            }
+        }
+        groups.extend(
+            clusters
+                .into_iter()
+                .map(|(_, members)| members)
+                .filter(|members| members.len() >= 2),
+        );
+    }
+    Ok(groups)
 }
 
+fn same_content(
+    hashing: &HashService,
+    strategy: DuplicateStrategy,
+    a: &Full,
+    b: &Full,
+) -> Result<bool, FileMoverError> {
+    Ok(match strategy {
+        // Content rows are keyed by the whole-file digest: identical
+        // bytes share one row.
+        DuplicateStrategy::ExactHash => a.content.id == b.content.id,
+        DuplicateStrategy::ImageData => {
+            hashing
+                .prove(a, b)
+                .map_err(|e| FileMoverError::Other(e.to_string()))?
+                == Proof::Same
+        }
+    })
+}
+
+/// Bring the files directly inside `dir_a` and `dir_b` together in `dst`:
+/// of each group of duplicates ([`find_duplicates`]) only the best copy
+/// (the biggest, then the shortest name) is transferred; the others stay
+/// where they are.
 pub fn merge_dirs(
     dir_a: &Path,
     dir_b: &Path,
     dst: &Path,
     op: Operation,
     strategy: DuplicateStrategy,
+    hashing: &HashService,
 ) -> Result<(), FileMoverError> {
     let mut files: Vec<PathBuf> = Vec::new();
     collect_shallow(dir_a, &mut files)?;
     collect_shallow(dir_b, &mut files)?;
 
-    let dupes = find_duplicates(&files, strategy)?;
+    let dupes = find_duplicates(&files, strategy, hashing)?;
 
     let mut discarded: HashSet<PathBuf> = HashSet::new();
     for set in &dupes {
@@ -63,6 +134,7 @@ pub fn merge_dirs(
         }
     }
 
+    let journal = Journal::new(hashing, "merge-dirs");
     let mut names = NameRegistry::new();
     for path in &files {
         if discarded.contains(path) {
@@ -72,20 +144,16 @@ pub fn merge_dirs(
         let unique = names.claim(dst, filename);
 
         let target = dst.join(unique);
-        relocate_file(path, &target, op)?;
+        journal.place(
+            path,
+            &target,
+            op_for(op, MoveOp::Transfer),
+            None,
+            "merge folders",
+        )?;
     }
 
     Ok(())
-}
-
-fn hash_for_strategy(path: &Path, strategy: DuplicateStrategy) -> Result<u64, FileMoverError> {
-    match strategy {
-        DuplicateStrategy::ExactHash => Ok(hash_all_bytes(path)?),
-        DuplicateStrategy::ImageData => match hash_image_data(path, ReadLimit::All) {
-            Ok(hash) => Ok(hash),
-            Err(_) => Ok(hash_all_bytes(path)?),
-        },
-    }
 }
 
 fn select_best(paths: &[PathBuf]) -> Result<&PathBuf, FileMoverError> {

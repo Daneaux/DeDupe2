@@ -1,12 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::dates::is_event_name;
 use super::duplicates::confirmed_groups;
+use super::journal::Journal;
 use super::library::MovePlan;
 use super::naming::NameRegistry;
-use super::safe_fs::{relocate_file, remove_if_empty};
-use super::{FileMoverError, Operation, Progress};
+use super::safe_fs::remove_if_empty;
+use super::{FileMoverError, Progress};
+use crate::hashing::moves::MoveOp;
+use crate::hashing::HashService;
 use crate::image_reader::collect_image_files;
 
 #[derive(Debug)]
@@ -35,34 +38,27 @@ struct EventFolder {
     name: String,
 }
 
+/// What [`consolidate_events`] would do, without touching any file.
 pub fn preview_consolidate_events(
     dir: &Path,
     purgatory: Option<&Path>,
-) -> Result<ConsolidationPlan, FileMoverError> {
-    preview_consolidate_events_with_progress(dir, purgatory, &|_, _| {})
-}
-
-pub fn preview_consolidate_events_with_progress(
-    dir: &Path,
-    purgatory: Option<&Path>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<ConsolidationPlan, FileMoverError> {
-    consolidate_plan(dir, purgatory, progress)
+    consolidate_plan(dir, purgatory, hashing, progress)
 }
 
+/// Fold same-day event folders into one: unique files move into the
+/// keeper folder (journaled transfers), proven duplicates go to purgatory
+/// (journaled purges naming their keeper), emptied folders are removed.
 pub fn consolidate_events(
     dir: &Path,
     purgatory: Option<&Path>,
-) -> Result<ConsolidationOutcome, FileMoverError> {
-    consolidate_events_with_progress(dir, purgatory, &|_, _| {})
-}
-
-pub fn consolidate_events_with_progress(
-    dir: &Path,
-    purgatory: Option<&Path>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<ConsolidationOutcome, FileMoverError> {
-    let plan = consolidate_plan(dir, purgatory, progress)?;
+    let plan = consolidate_plan(dir, purgatory, hashing, progress)?;
+    let journal = Journal::new(hashing, "consolidate");
 
     let moves_total: usize = plan
         .entries
@@ -79,13 +75,24 @@ pub fn consolidate_events_with_progress(
 
     for entry in &plan.entries {
         for m in &entry.moved {
-            relocate_file(&m.source, &m.target, Operation::Move)?;
+            journal.place(
+                &m.source,
+                &m.target,
+                MoveOp::Transfer,
+                None,
+                "consolidate same-day events",
+            )?;
             outcome.moved_files += 1;
             done += 1;
             progress(done, moves_total);
         }
         for m in &entry.purged {
-            relocate_file(&m.source, &m.target, Operation::Move)?;
+            let keeper = m.keeper.as_deref();
+            let reason = match keeper {
+                Some(keeper) => format!("proven duplicate of {}", keeper.display()),
+                None => "proven duplicate".to_string(),
+            };
+            journal.place(&m.source, &m.target, MoveOp::Purge, keeper, &reason)?;
             outcome.purged_files += 1;
             done += 1;
             progress(done, moves_total);
@@ -102,6 +109,7 @@ pub fn consolidate_events_with_progress(
 fn consolidate_plan(
     dir: &Path,
     purgatory: Option<&Path>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<ConsolidationPlan, FileMoverError> {
     let purgatory = match purgatory {
@@ -135,39 +143,59 @@ fn consolidate_plan(
         }
 
         let abs: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
-        // Purge only files whose full content matches the group's keeper.
-        let purged: HashSet<usize> = confirmed_groups(&abs, progress)
-            .into_iter()
-            .flat_map(|group| group.into_iter().skip(1))
-            .collect();
+        // Purge only files whose full content matches the group's keeper;
+        // each purged file remembers its keeper (by index).
+        let mut keeper_of: HashMap<usize, usize> = HashMap::new();
+        for content_group in confirmed_groups(&abs, hashing, progress) {
+            for &dup in &content_group[1..] {
+                keeper_of.insert(dup, content_group[0]);
+            }
+        }
 
         let mut keep_names = NameRegistry::new();
         let mut purge_names = NameRegistry::new();
 
-        let mut moved = Vec::new();
-        let mut purged_plans = Vec::new();
-
-        for (i, (path, origin)) in files.iter().enumerate() {
-            let filename = path
-                .file_name()
+        let filename = |path: &Path| {
+            path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("file")
-                .to_string();
+                .to_string()
+        };
 
-            if purged.contains(&i) {
-                let dest_dir = purgatory.join(&group[*origin].name);
-                let unique = purge_names.claim(&dest_dir, &filename);
-                purged_plans.push(MovePlan {
-                    source: path.clone(),
-                    target: dest_dir.join(&unique),
-                });
-            } else if *origin != 0 {
-                let unique = keep_names.claim(&keeper.path, &filename);
+        // Where every kept file ends up: its own folder, or the keeper
+        // folder it is moved into.
+        let mut moved = Vec::new();
+        let mut final_path: HashMap<usize, PathBuf> = HashMap::new();
+        for (i, (path, origin)) in files.iter().enumerate() {
+            if keeper_of.contains_key(&i) {
+                continue;
+            }
+            if *origin == 0 {
+                final_path.insert(i, path.clone());
+            } else {
+                let unique = keep_names.claim(&keeper.path, &filename(path));
+                let target = keeper.path.join(&unique);
+                final_path.insert(i, target.clone());
                 moved.push(MovePlan {
                     source: path.clone(),
-                    target: keeper.path.join(&unique),
+                    target,
+                    keeper: None,
                 });
             }
+        }
+
+        let mut purged_plans = Vec::new();
+        for (i, (path, origin)) in files.iter().enumerate() {
+            let Some(keeper_index) = keeper_of.get(&i) else {
+                continue;
+            };
+            let dest_dir = purgatory.join(&group[*origin].name);
+            let unique = purge_names.claim(&dest_dir, &filename(path));
+            purged_plans.push(MovePlan {
+                source: path.clone(),
+                target: dest_dir.join(&unique),
+                keeper: final_path.get(keeper_index).cloned(),
+            });
         }
 
         let folded: Vec<String> = group[1..].iter().map(|f| f.name.clone()).collect();

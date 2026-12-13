@@ -17,6 +17,7 @@ use super::identity::{FileStat, Identity, Located};
 use super::store::{
     ContentId, ContentRow, DecodedRecord, LocationId, LocationRow, Store, StoreError,
 };
+use crate::exif::CreationDate;
 use crate::Progress;
 
 #[derive(Debug)]
@@ -84,18 +85,31 @@ pub enum Proof {
     Different,
 }
 
-/// Bytes-read accounting for a batch, surfaced in the UI.
+/// Running totals of answers served from the store (`reused`) and
+/// answers that had to read the file (`computed`), over every stage, since
+/// the service was created. Pages diff two snapshots to show what one scan
+/// reused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BatchStats {
-    pub files: usize,
+pub struct ServiceStats {
     pub reused: usize,
     pub computed: usize,
-    pub unreadable: usize,
+}
+
+impl ServiceStats {
+    /// What happened between `earlier` and `self`.
+    pub fn since(&self, earlier: &ServiceStats) -> ServiceStats {
+        ServiceStats {
+            reused: self.reused.saturating_sub(earlier.reused),
+            computed: self.computed.saturating_sub(earlier.computed),
+        }
+    }
 }
 
 pub struct HashService {
     store: Store,
     identity: Identity,
+    reused: AtomicUsize,
+    computed: AtomicUsize,
 }
 
 impl HashService {
@@ -103,7 +117,22 @@ impl HashService {
         Self {
             store,
             identity: Identity::new(),
+            reused: AtomicUsize::new(0),
+            computed: AtomicUsize::new(0),
         }
+    }
+
+    /// See [`ServiceStats`].
+    pub fn stats(&self) -> ServiceStats {
+        ServiceStats {
+            reused: self.reused.load(Ordering::Relaxed),
+            computed: self.computed.load(Ordering::Relaxed),
+        }
+    }
+
+    fn count(&self, reused: bool) {
+        let counter = if reused { &self.reused } else { &self.computed };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A service over a throwaway in-memory store.
@@ -136,6 +165,7 @@ impl HashService {
     pub fn shallow(&self, path: &Path) -> Result<Shallow> {
         let (located, row) = self.observe(path)?;
         if let Some(record) = row.shallow {
+            self.count(true);
             return Ok(Shallow {
                 located,
                 location: row.id,
@@ -146,12 +176,13 @@ impl HashService {
         if let Some(why) = row.unreadable {
             return Err(ServiceError::Unreadable(why));
         }
-        let record = match extract::shallow(path) {
+        let record = match guarded(|| extract::shallow(path)) {
             Ok(record) => record,
             Err(e) => return Err(self.unreadable(&row, e)),
         };
         self.ensure_unchanged(&located)?;
         self.store.set_shallow(row.id, &record)?;
+        self.count(false);
         Ok(Shallow {
             located,
             location: row.id,
@@ -165,6 +196,7 @@ impl HashService {
         let (located, row) = self.observe(path)?;
         if let Some(content) = row.content {
             if let Some(content) = self.store.content(content)? {
+                self.count(true);
                 return Ok(Full {
                     located,
                     location: row.id,
@@ -176,13 +208,14 @@ impl HashService {
         if let Some(why) = row.unreadable {
             return Err(ServiceError::Unreadable(why));
         }
-        let record: FullRecord = match extract::full(path) {
+        let record: FullRecord = match guarded(|| extract::full(path)) {
             Ok(record) => record,
             Err(e) => return Err(self.unreadable(&row, e)),
         };
         self.ensure_unchanged(&located)?;
         let id = self.store.set_full(row.id, &record)?;
         let content = self.content_row(id)?;
+        self.count(false);
         Ok(Full {
             located,
             location: row.id,
@@ -191,18 +224,95 @@ impl HashService {
         })
     }
 
-    /// The capture date embedded in the file (`None` when it has none), read
-    /// once per unchanged file. Folder-name fallbacks are not stored: they
-    /// depend on where the file is, and are cheap to recompute.
+    /// The capture date embedded in the file (`None` when it has none):
+    /// see [`HashService::capture_dates`].
     pub fn capture_date(&self, path: &Path) -> Result<Option<String>> {
-        let (located, row) = self.observe(path)?;
-        if let Some(stored) = row.capture_date {
-            return Ok(stored);
+        self.capture_dates(&[path.to_path_buf()], &|_, _| {})
+            .pop()
+            .expect("one result per path")
+    }
+
+    /// The capture dates embedded in the files, each worked out once per
+    /// unchanged file and stored:
+    /// 1. the in-process readers (EXIF, CIFF, RAW, XMP), per file, in
+    ///    parallel, each with a time limit;
+    /// 2. ONE batched exiftool run for every file they couldn't date.
+    ///
+    /// "No date" is stored too, but only once exiftool actually ran: if it
+    /// is missing or times out, undated files are asked again next time.
+    /// Folder-name fallbacks are never stored (they depend on where the
+    /// file is); see [`HashService::creation_dates`].
+    pub fn capture_dates(
+        &self,
+        paths: &[PathBuf],
+        progress: Progress,
+    ) -> Vec<Result<Option<String>>> {
+        enum Step {
+            Done(Option<String>),
+            /// The readers found nothing: ask exiftool.
+            Ask(Located, LocationId),
         }
-        let date = crate::exif::embedded_capture_date(path).map(|d| d.to_string());
-        self.ensure_unchanged(&located)?;
-        self.store.set_capture_date(row.id, date.as_deref())?;
-        Ok(date)
+        let steps: Vec<Result<Step>> = self.batch(paths, progress, |path| {
+            let (located, row) = self.observe(path)?;
+            if let Some(stored) = row.capture_date {
+                self.count(true);
+                return Ok(Step::Done(stored));
+            }
+            match crate::exif::embedded_capture_date(&located.path) {
+                Some(date) => {
+                    let date = date.to_string();
+                    self.ensure_unchanged(&located)?;
+                    self.store.set_capture_date(row.id, Some(&date))?;
+                    self.count(false);
+                    Ok(Step::Done(Some(date)))
+                }
+                None => Ok(Step::Ask(located, row.id)),
+            }
+        });
+
+        let ask: Vec<PathBuf> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Ok(Step::Ask(located, _)) => Some(located.path.clone()),
+                _ => None,
+            })
+            .collect();
+        let answers = if ask.is_empty() {
+            Ok(Default::default())
+        } else {
+            crate::exif::exiftool_dates_batch_with_timeout(&ask)
+        };
+
+        steps
+            .into_iter()
+            .map(|step| match step? {
+                Step::Done(date) => Ok(date),
+                Step::Ask(located, location) => {
+                    let Ok(answers) = &answers else {
+                        return Ok(None); // exiftool didn't run: store nothing
+                    };
+                    let date = answers.get(&located.path).map(|d| d.to_string());
+                    self.ensure_unchanged(&located)?;
+                    self.store.set_capture_date(location, date.as_deref())?;
+                    self.count(false);
+                    Ok(date)
+                }
+            })
+            .collect()
+    }
+
+    /// The date each file was taken, as the dating workflows use it: the
+    /// stored or extracted capture date ([`HashService::capture_dates`]),
+    /// else the date its folder name implies, else `Unknown`.
+    pub fn creation_dates(&self, paths: &[PathBuf], progress: Progress) -> Vec<CreationDate> {
+        self.capture_dates(paths, progress)
+            .into_iter()
+            .zip(paths)
+            .map(|(date, path)| match date {
+                Ok(Some(date)) => CreationDate::DateCreated(date),
+                _ => crate::exif::folder_proxy_date(path).unwrap_or(CreationDate::Unknown),
+            })
+            .collect()
     }
 
     /// Perceptual data for the Similar tab: one decode per unchanged file,
@@ -211,6 +321,7 @@ impl HashService {
     pub fn decoded(&self, path: &Path) -> Result<Option<DecodedRecord>> {
         let (located, row) = self.observe(path)?;
         if let Some(decoded) = row.decoded {
+            self.count(true);
             return Ok(Some(decoded));
         }
         let Some(record) = decode(path) else {
@@ -218,6 +329,7 @@ impl HashService {
         };
         self.ensure_unchanged(&located)?;
         self.store.set_decoded(row.id, &record)?;
+        self.count(false);
         Ok(Some(record))
     }
 
@@ -250,15 +362,6 @@ impl HashService {
     /// [`HashService::full`] for many files in parallel, in input order.
     pub fn full_batch(&self, paths: &[PathBuf], progress: Progress) -> Vec<Result<Full>> {
         self.batch(paths, progress, |path| self.full(path))
-    }
-
-    /// [`HashService::capture_date`] for many files in parallel.
-    pub fn capture_dates(
-        &self,
-        paths: &[PathBuf],
-        progress: Progress,
-    ) -> Vec<Result<Option<String>>> {
-        self.batch(paths, progress, |path| self.capture_date(path))
     }
 
     fn batch<T: Send>(
@@ -309,6 +412,13 @@ impl HashService {
             Err(ServiceError::Changed(before.path.clone()))
         }
     }
+}
+
+/// Run a reader, turning a panic (a parser bug on a malformed file) into an
+/// error, so one bad file never takes a whole batch down.
+fn guarded<T>(read: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err(io::Error::other("the reader crashed on this file")))
 }
 
 /// Decode once and derive the perceptual data; decoder panics count as

@@ -1,49 +1,18 @@
 //! Turning directories into snapshots of their media files.
 //!
-//! This module owns discovery, cheap stat metadata, and shallow hashing.
-//! Comparison consumes the resulting [`TreeSnapshot`]s and only groups
-//! hashes; it never walks or hashes a tree itself. Date extraction is a
-//! separate, slower pass, so a fast scan does not pay for EXIF.
+//! This module owns discovery and cheap stat metadata; the shallow hashes
+//! come from the hashing service, so a file already hashed (by any tab, in
+//! any earlier run) is not read again. Comparison consumes the resulting
+//! [`TreeSnapshot`]s and only groups hashes; it never walks or hashes a
+//! tree itself. Date extraction is a separate, slower pass, so a fast scan
+//! does not pay for EXIF.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::SystemTime;
 
-use rayon::prelude::*;
-
-use crate::image_reader::{collect_image_files, hash_image_data_status, ImageReaderError};
-use crate::scanner::cache::ScanCache;
+use crate::hashing::HashService;
+use crate::image_reader::{collect_image_files, ImageReaderError};
 use crate::Progress;
-
-/// Hash result per file: `decoded` is `true` when the hash came from the
-/// decoder, `false` when the file was unreadable and the raw-byte fallback
-/// was used.
-#[derive(Debug, Clone, Copy)]
-pub struct FileHash {
-    pub hash: u64,
-    pub decoded: bool,
-}
-
-/// Hash the first `prefix_bytes` of each file's encoded image data, in
-/// parallel. `progress(done, total)` is invoked once per completed file.
-pub fn hash_image_data_parallel(
-    paths: &[PathBuf],
-    prefix_bytes: usize,
-    progress: Progress,
-) -> Vec<FileHash> {
-    let total = paths.len();
-    let done = AtomicUsize::new(0);
-
-    paths
-        .par_iter()
-        .map(|path| {
-            let (hash, decoded) = hash_image_data_status(path, prefix_bytes);
-            progress(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            FileHash { hash, decoded }
-        })
-        .collect()
-}
 
 /// One media file as discovered by a fast scan.
 #[derive(Debug, Clone)]
@@ -51,15 +20,19 @@ pub struct ScannedFile {
     pub path: PathBuf,
     pub size: u64,
     pub modified: Option<SystemTime>,
-    /// First `prefix_bytes` of encoded image data.
+    /// The shallow hash: the first 64 KB of encoded image data (see
+    /// [`crate::hashing::extract::ShallowRecord`]).
     pub hash: u64,
-    /// Whether `hash` came from the decoder (as opposed to the unreadable
-    /// raw-byte fallback).
+    /// Whether the format was recognized and `hash` covers image data. An
+    /// unrecognized file hashes its raw bytes; an unreadable one has no
+    /// hash at all (`hash` 0). Either way it is `false`, and the file is
+    /// reported, never grouped.
     pub decoded: bool,
 }
 
 /// What a scan did: how many files it found, how many shallow hashes came
-/// from the shared cache, and how many could not be decoded.
+/// from the database, how many had to be read, and how many could not be
+/// decoded (unrecognized or unreadable).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ScanStats {
     pub files: usize,
@@ -85,63 +58,33 @@ impl TreeSnapshot {
     }
 }
 
-/// Scan one tree through the optional cache.
+/// Scan one tree.
 pub fn scan_tree(
     root: &Path,
-    prefix_bytes: usize,
-    cache: Option<&Mutex<ScanCache>>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<TreeSnapshot, ImageReaderError> {
-    let mut trees = scan_trees(&[root.to_path_buf()], prefix_bytes, cache, progress)?;
+    let mut trees = scan_trees(&[root.to_path_buf()], hashing, progress)?;
     Ok(trees.remove(0))
 }
 
 /// Scan several trees in one pass so progress covers all of them and each
-/// file is hashed exactly once. Snapshots come back in root order.
+/// file is asked for once. Snapshots come back in root order.
 pub fn scan_trees(
     roots: &[PathBuf],
-    prefix_bytes: usize,
-    cache: Option<&Mutex<ScanCache>>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<Vec<TreeSnapshot>, ImageReaderError> {
-    let mut entries: Vec<(usize, PathBuf)> = Vec::new();
+    let mut owners: Vec<usize> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
     for (index, root) in roots.iter().enumerate() {
         for path in collect_image_files(root)? {
-            entries.push((index, path));
+            owners.push(index);
+            paths.push(path);
         }
     }
 
-    let total = entries.len();
-    let done = AtomicUsize::new(0);
-
-    let scanned: Vec<(usize, ScannedFile, bool)> = entries
-        .par_iter()
-        .map(|(index, path)| {
-            let meta = std::fs::metadata(path).ok();
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let modified = meta.as_ref().and_then(|m| m.modified().ok());
-
-            let ((hash, decoded), reused) = match cache {
-                Some(cache) => {
-                    crate::scanner::cache::shallow_hash_cached(cache, path, prefix_bytes)
-                }
-                None => (hash_image_data_status(path, prefix_bytes), false),
-            };
-
-            progress(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            (
-                *index,
-                ScannedFile {
-                    path: path.clone(),
-                    size,
-                    modified,
-                    hash,
-                    decoded,
-                },
-                reused,
-            )
-        })
-        .collect();
+    let shallow = hashing.shallow_batch(&paths, progress);
 
     let now = SystemTime::now();
     let mut trees: Vec<TreeSnapshot> = roots
@@ -154,20 +97,47 @@ pub fn scan_trees(
         })
         .collect();
 
-    // `par_iter().collect()` preserves order, so files stay sorted per root
-    // (`collect_image_files` sorts) and snapshots keep the caller's root order.
-    for (index, file, reused) in scanned {
+    // `shallow_batch` keeps input order, so files stay sorted per root
+    // (`collect_image_files` sorts) and snapshots keep the caller's order.
+    for ((index, path), result) in owners.into_iter().zip(paths).zip(shallow) {
         let tree = &mut trees[index];
+        let (size, modified, hash, decoded) = match result {
+            Ok(found) => {
+                if found.reused {
+                    tree.stats.reused += 1;
+                } else {
+                    tree.stats.computed += 1;
+                }
+                let modified = found.located.stat.mtime_ns.and_then(|ns| {
+                    let ns = u64::try_from(ns).ok()?;
+                    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns))
+                });
+                (
+                    found.located.stat.size,
+                    modified,
+                    found.record.hash,
+                    found.record.decoded,
+                )
+            }
+            Err(e) => {
+                tracing::debug!("unreadable: {}: {e}", path.display());
+                let meta = std::fs::metadata(&path).ok();
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let modified = meta.as_ref().and_then(|m| m.modified().ok());
+                (size, modified, 0, false)
+            }
+        };
         tree.stats.files += 1;
-        if reused {
-            tree.stats.reused += 1;
-        } else {
-            tree.stats.computed += 1;
-        }
-        if !file.decoded {
+        if !decoded {
             tree.stats.unreadable += 1;
         }
-        tree.files.push(file);
+        tree.files.push(ScannedFile {
+            path,
+            size,
+            modified,
+            hash,
+            decoded,
+        });
     }
 
     Ok(trees)

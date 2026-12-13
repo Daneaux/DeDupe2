@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use askama::Template;
-use axum::extract::Form;
+use axum::extract::{Form, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
 use crate::filemover::{
-    consolidate_events_with_progress, default_event_purgatory,
-    preview_consolidate_events_with_progress, ConsolidationOutcome, ConsolidationPlan,
+    consolidate_events, default_event_purgatory, preview_consolidate_events, ConsolidationOutcome,
+    ConsolidationPlan,
 };
 use crate::web::common::{sse_stream, to_string, Msg};
 use crate::web::AppState;
@@ -73,6 +73,7 @@ async fn consolidate_form() -> ConsolidateFormTemplate {
 }
 
 async fn consolidate_preview(
+    State(state): State<AppState>,
     Form(form): Form<ConsolidateForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let dir_str = form.dir.trim().to_string();
@@ -95,7 +96,7 @@ async fn consolidate_preview(
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        match preview_consolidate_events_with_progress(&dir, purgatory.as_deref(), &progress) {
+        match preview_consolidate_events(&dir, purgatory.as_deref(), &state.hashing, &progress) {
             Ok(plan) => {
                 let html = render_consolidate_preview(&plan, &dir_str);
                 let _ = done_tx.send(Msg::Done(html));
@@ -110,6 +111,7 @@ async fn consolidate_preview(
 }
 
 async fn consolidate_run(
+    State(state): State<AppState>,
     Form(form): Form<ConsolidateForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let dir_str = form.dir.trim().to_string();
@@ -138,7 +140,7 @@ async fn consolidate_run(
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        match consolidate_events_with_progress(&dir, purgatory.as_deref(), &progress) {
+        match consolidate_events(&dir, purgatory.as_deref(), &state.hashing, &progress) {
             Ok(outcome) => {
                 let html = render_consolidate_done(&outcome, &purgatory_render);
                 let _ = done_tx.send(Msg::Done(html));

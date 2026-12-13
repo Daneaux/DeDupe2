@@ -3,8 +3,12 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
-use dedupe2::scanner::cache::ScanCache;
 use dedupe2::scanner::scan::{scan_tree, scan_trees};
+
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
 
 fn write_file(dir: &Path, rel: &str, contents: &[u8]) {
     let path = dir.join(rel);
@@ -33,7 +37,7 @@ fn scan_finds_supported_images_only() {
     write_file(dir.path(), "c.txt", b"text");
     write_file(dir.path(), "noext", b"data");
 
-    let tree = scan_tree(dir.path(), 64 * 1024, None, &|_, _| {}).unwrap();
+    let tree = scan_tree(dir.path(), &hashing(), &|_, _| {}).unwrap();
 
     let names: Vec<String> = tree
         .files
@@ -59,8 +63,7 @@ fn scan_trees_keeps_roots_separate_and_in_order() {
 
     let trees = scan_trees(
         &[b.path().to_path_buf(), a.path().to_path_buf()],
-        64 * 1024,
-        None,
+        &hashing(),
         &|_, _| {},
     )
     .unwrap();
@@ -73,13 +76,13 @@ fn scan_trees_keeps_roots_separate_and_in_order() {
 }
 
 #[test]
-fn scan_reuses_cached_shallow_hashes() {
+fn scan_reuses_stored_shallow_hashes() {
     let dir = tempfile::tempdir().unwrap();
     write_file(dir.path(), "a.jpg", &fixture("jpg-exif-mod/image1.JPG"));
-    let cache = Mutex::new(ScanCache::new());
+    let hashing = hashing();
 
-    let first = scan_tree(dir.path(), 64 * 1024, Some(&cache), &|_, _| {}).unwrap();
-    let second = scan_tree(dir.path(), 64 * 1024, Some(&cache), &|_, _| {}).unwrap();
+    let first = scan_tree(dir.path(), &hashing, &|_, _| {}).unwrap();
+    let second = scan_tree(dir.path(), &hashing, &|_, _| {}).unwrap();
 
     assert_eq!(first.stats.computed, 1);
     assert_eq!(first.stats.reused, 0);
@@ -106,7 +109,7 @@ fn scan_skips_symlinked_files_and_directory_loops() {
     symlink(dir.path().join("real/a.jpg"), dir.path().join("linked.jpg")).unwrap();
     symlink(dir.path(), dir.path().join("sub/loop")).unwrap();
 
-    let tree = scan_tree(dir.path(), 64 * 1024, None, &|_, _| {}).unwrap();
+    let tree = scan_tree(dir.path(), &hashing(), &|_, _| {}).unwrap();
     assert_eq!(tree.stats.files, 1);
     assert_eq!(tree.files[0].path, dir.path().join("real/a.jpg"));
 }
@@ -123,8 +126,7 @@ fn scan_reports_progress_once_per_file_across_roots() {
     let calls = Mutex::new(Vec::new());
     let trees = scan_trees(
         &[a.path().to_path_buf(), b.path().to_path_buf()],
-        64 * 1024,
-        None,
+        &hashing(),
         &|done, total| calls.lock().unwrap().push((done, total)),
     )
     .unwrap();
@@ -141,7 +143,7 @@ fn scan_reports_progress_once_per_file_across_roots() {
     // An empty tree completes without inventing any progress.
     let empty = tempfile::tempdir().unwrap();
     let calls = Mutex::new(Vec::new());
-    let tree = scan_tree(empty.path(), 64 * 1024, None, &|done, total| {
+    let tree = scan_tree(empty.path(), &hashing(), &|done, total| {
         calls.lock().unwrap().push((done, total))
     })
     .unwrap();

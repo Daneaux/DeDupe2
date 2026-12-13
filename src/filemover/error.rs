@@ -41,6 +41,17 @@ impl From<TransferError> for FileMoverError {
     }
 }
 
+impl From<crate::hashing::moves::MoveError> for FileMoverError {
+    fn from(e: crate::hashing::moves::MoveError) -> Self {
+        use crate::hashing::moves::MoveError;
+        match e {
+            MoveError::Transfer(e) => Self::Transfer(e),
+            MoveError::Io(e) => Self::Io(e),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
 impl From<walkdir::Error> for FileMoverError {
     fn from(e: walkdir::Error) -> Self {
         Self::Other(e.to_string())

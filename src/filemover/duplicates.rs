@@ -1,12 +1,12 @@
 //! Deciding which files are duplicates *before* anything is purged.
 //!
-//! A shallow hash (first 64 KB of encoded image data) only nominates
-//! candidates. A group is formed only from files whose full content is proven
-//! identical by [`content_match`]; files that cannot be read or decoded are
-//! never grouped with anything they are not byte-identical to.
+//! The shallow hash (first 64 KB of encoded image data) only nominates
+//! candidates. A group is formed only from files the hashing service proves
+//! to hold the same picture from their full results; files that cannot be
+//! read are never grouped with anything.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -14,58 +14,97 @@ use rayon::prelude::*;
 
 use super::naming::name_len;
 use super::Progress;
-use crate::exif::embedded_capture_date;
-use crate::scanner::compare::{content_match, ContentMatch};
-use crate::scanner::scan::{hash_image_data_parallel, FileHash};
-
-/// Bytes of encoded image data the shallow hash covers.
-const SHALLOW_PREFIX: usize = 64 * 1024;
+use crate::hashing::extract::ShallowRecord;
+use crate::hashing::service::Full;
+use crate::hashing::{HashService, Proof};
 
 /// Partition `paths` (by index) into groups of files with identical content.
 /// Every file appears in exactly one group; singletons are unique files.
 /// Within a group the keeper comes first (see [`keeper_rank`]); groups are
 /// ordered by their keeper's path.
-pub(super) fn confirmed_groups(paths: &[PathBuf], progress: Progress) -> Vec<Vec<usize>> {
-    let hashes = hash_image_data_parallel(paths, SHALLOW_PREFIX, progress);
-    let mut groups = group_by_content(
-        paths,
-        &hashes,
-        &|a, b| content_match(a, b) == ContentMatch::Same,
-        progress,
-    );
-    groups
-        .par_iter_mut()
+pub(super) fn confirmed_groups(
+    paths: &[PathBuf],
+    hashing: &HashService,
+    progress: Progress,
+) -> Vec<Vec<usize>> {
+    let keys: Vec<Option<ShallowRecord>> = hashing
+        .shallow_batch(paths, progress)
+        .into_iter()
+        .map(|shallow| shallow.ok().map(|s| s.record))
+        .collect();
+
+    // Only files sharing a shallow bucket need their full results.
+    let mut bucket_sizes: HashMap<ShallowRecord, usize> = HashMap::new();
+    for key in keys.iter().flatten() {
+        *bucket_sizes.entry(*key).or_default() += 1;
+    }
+    let contested: Vec<usize> = (0..paths.len())
+        .filter(|&i| keys[i].is_some_and(|k| bucket_sizes[&k] > 1))
+        .collect();
+    let contested_paths: Vec<PathBuf> = contested.iter().map(|&i| paths[i].clone()).collect();
+    let fulls: HashMap<usize, Full> = contested
+        .iter()
+        .zip(hashing.full_batch(&contested_paths, progress))
+        .filter_map(|(&i, full)| full.ok().map(|full| (i, full)))
+        .collect();
+    let same = |a: usize, b: usize| match (fulls.get(&a), fulls.get(&b)) {
+        (Some(x), Some(y)) => matches!(hashing.prove(x, y), Ok(Proof::Same)),
+        _ => false,
+    };
+
+    let mut groups = group_by_content(paths, &keys, &same, progress);
+
+    // One date pass (one exiftool run) for every file that competes to be
+    // a keeper.
+    let competing: Vec<usize> = groups
+        .iter()
         .filter(|g| g.len() > 1)
-        .for_each(|group| {
-            group.sort_by_cached_key(|&i| keeper_rank(&paths[i]));
-        });
+        .flatten()
+        .copied()
+        .collect();
+    let competing_paths: Vec<PathBuf> = competing.iter().map(|&i| paths[i].clone()).collect();
+    let dated: HashSet<usize> = competing
+        .iter()
+        .zip(hashing.capture_dates(&competing_paths, &|_, _| {}))
+        .filter(|(_, date)| matches!(date, Ok(Some(_))))
+        .map(|(&i, _)| i)
+        .collect();
+    for group in groups.iter_mut().filter(|g| g.len() > 1) {
+        group.sort_by_cached_key(|&i| keeper_rank(&paths[i], dated.contains(&i)));
+    }
     groups.sort_by(|a, b| paths[a[0]].cmp(&paths[b[0]]));
     groups
 }
 
 /// Sort key for choosing which of several identical-content copies to keep
 /// (smallest first). Copies can differ only in metadata, so prefer the one
-/// that carries the most: an embedded capture date first, then the larger
-/// file (identical image data plus more bytes means more metadata), then
-/// the shorter name, then the path for determinism.
-fn keeper_rank(path: &Path) -> (bool, Reverse<u64>, usize, PathBuf) {
-    let undated = embedded_capture_date(path).is_none();
+/// that carries the most: an embedded capture date first (as stored by the
+/// hashing service), then the larger file (identical image data plus more
+/// bytes means more metadata), then the shorter name, then the path for
+/// determinism.
+fn keeper_rank(path: &Path, dated: bool) -> (bool, Reverse<u64>, usize, PathBuf) {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    (undated, Reverse(size), name_len(path), path.to_path_buf())
+    (!dated, Reverse(size), name_len(path), path.to_path_buf())
 }
 
-/// [`confirmed_groups`] with the shallow hashes and the content test given.
+/// [`confirmed_groups`] with the shallow keys (`None`: unreadable) and the
+/// content test (by index) given.
 fn group_by_content(
     paths: &[PathBuf],
-    hashes: &[FileHash],
-    same: &(dyn Fn(&Path, &Path) -> bool + Sync),
+    keys: &[Option<ShallowRecord>],
+    same: &(dyn Fn(usize, usize) -> bool + Sync),
     progress: Progress,
 ) -> Vec<Vec<usize>> {
-    // Decoded and fallback (raw-bytes) hashes live in different spaces, and
-    // every unreadable file shares the fallback value, so they never mix.
-    let mut buckets: HashMap<(u64, bool), Vec<usize>> = HashMap::new();
-    for (i, fh) in hashes.iter().enumerate() {
-        buckets.entry((fh.hash, fh.decoded)).or_default().push(i);
+    // Decoded and fallback (raw-bytes) hashes live in different spaces
+    // (the record's `decoded` flag is part of the key), and unreadable
+    // files are never grouped.
+    let mut buckets: HashMap<ShallowRecord, Vec<usize>> = HashMap::new();
+    let mut singles: Vec<Vec<usize>> = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        match key {
+            Some(key) => buckets.entry(*key).or_default().push(i),
+            None => singles.push(vec![i]),
+        }
     }
 
     let keeper_order = |&a: &usize, &b: &usize| {
@@ -92,7 +131,7 @@ fn group_by_content(
             }
             let mut clusters: Vec<Vec<usize>> = Vec::new();
             for (n, i) in bucket.into_iter().enumerate() {
-                match clusters.iter_mut().find(|c| same(&paths[c[0]], &paths[i])) {
+                match clusters.iter_mut().find(|c| same(c[0], i)) {
                     Some(cluster) => cluster.push(i),
                     None => clusters.push(vec![i]),
                 }
@@ -103,6 +142,7 @@ fn group_by_content(
             clusters
         })
         .collect();
+    groups.extend(singles);
 
     groups.sort_by(|a, b| paths[a[0]].cmp(&paths[b[0]]));
     groups
@@ -111,7 +151,16 @@ fn group_by_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exif::embedded_capture_date;
     use crate::filemover::test_support::{fixture, lookalike};
+
+    fn groups_of(paths: &[PathBuf]) -> Vec<Vec<usize>> {
+        confirmed_groups(paths, &HashService::in_memory().unwrap(), &no_progress)
+    }
+
+    fn key(hash: u64, decoded: bool) -> Option<ShallowRecord> {
+        Some(ShallowRecord { hash, decoded })
+    }
 
     fn no_progress(_: usize, _: usize) {}
 
@@ -147,7 +196,7 @@ mod tests {
         assert!(embedded_capture_date(&stripped).is_none(), "precondition");
 
         let paths = vec![stripped, dated];
-        let groups = confirmed_groups(&paths, &no_progress);
+        let groups = groups_of(&paths);
 
         assert_eq!(
             groups,
@@ -164,7 +213,7 @@ mod tests {
             fixture("HEIC-exif-mod/heic1-copy.heic"),
         ];
         assert_eq!(
-            confirmed_groups(&paths, &no_progress),
+            groups_of(&paths),
             vec![vec![1, 0]],
             "1489600 bytes beats 1489060"
         );
@@ -181,14 +230,18 @@ mod tests {
         lookalike(&original, &lookalike_path);
 
         let paths = vec![original, copy, lookalike_path];
-        let hashes = hash_image_data_parallel(&paths, SHALLOW_PREFIX, &no_progress);
+        let hashing = HashService::in_memory().unwrap();
+        let hashes: Vec<ShallowRecord> = paths
+            .iter()
+            .map(|p| hashing.shallow(p).unwrap().record)
+            .collect();
         assert!(hashes.iter().all(|h| h.decoded));
         assert!(
             hashes.iter().all(|h| h.hash == hashes[0].hash),
             "precondition: the three files share a shallow hash"
         );
 
-        let groups = confirmed_groups(&paths, &no_progress);
+        let groups = groups_of(&paths);
         assert_eq!(sorted(groups), vec![vec![0, 1], vec![2]]);
     }
 
@@ -199,29 +252,17 @@ mod tests {
             fixture("jpg-exif-mod/image1.JPG"),
             fixture("jpg-exif-mod/image1-exif.JPG"),
         ];
-        assert_eq!(confirmed_groups(&paths, &no_progress).len(), 1);
+        assert_eq!(groups_of(&paths).len(), 1);
     }
 
     #[test]
     fn unreadable_files_are_never_grouped() {
-        // Both fell back to the same raw hash (0 = read failed) and neither
-        // can be read now.
+        // Neither can be read: no shallow key, never compared.
         let dir = tempfile::tempdir().unwrap();
         let paths = vec![dir.path().join("gone1.jpg"), dir.path().join("gone2.jpg")];
-        let hashes = [
-            FileHash {
-                hash: 0,
-                decoded: false,
-            },
-            FileHash {
-                hash: 0,
-                decoded: false,
-            },
-        ];
-        let same = |a: &Path, b: &Path| content_match(a, b) == ContentMatch::Same;
-
-        let groups = group_by_content(&paths, &hashes, &same, &no_progress);
+        let groups = group_by_content(&paths, &[None, None], &|_, _| true, &no_progress);
         assert_eq!(sorted(groups), vec![vec![0], vec![1]]);
+        assert_eq!(sorted(groups_of(&paths)), vec![vec![0], vec![1]]);
     }
 
     #[test]
@@ -231,25 +272,18 @@ mod tests {
         for p in &paths {
             std::fs::write(p, b"not really a jpeg").unwrap();
         }
-        let hashes = hash_image_data_parallel(&paths, SHALLOW_PREFIX, &no_progress);
-        assert!(hashes.iter().all(|h| !h.decoded));
+        let hashing = HashService::in_memory().unwrap();
+        assert!(paths
+            .iter()
+            .all(|p| !hashing.shallow(p).unwrap().record.decoded));
 
-        assert_eq!(confirmed_groups(&paths, &no_progress), vec![vec![0, 1]]);
+        assert_eq!(groups_of(&paths), vec![vec![0, 1]]);
     }
 
     #[test]
     fn decoded_and_fallback_hashes_never_meet() {
         let paths = vec![PathBuf::from("/d.jpg"), PathBuf::from("/f.jpg")];
-        let hashes = [
-            FileHash {
-                hash: 7,
-                decoded: true,
-            },
-            FileHash {
-                hash: 7,
-                decoded: false,
-            },
-        ];
+        let hashes = [key(7, true), key(7, false)];
         let groups = group_by_content(&paths, &hashes, &|_, _| true, &no_progress);
         assert_eq!(groups.len(), 2, "never even compared");
     }
@@ -261,15 +295,9 @@ mod tests {
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        let hashes = vec![
-            FileHash {
-                hash: 1,
-                decoded: true
-            };
-            4
-        ];
-        let image = |p: &Path| p.to_string_lossy().contains('a');
-        let same = |a: &Path, b: &Path| image(a) == image(b);
+        let hashes = vec![key(1, true); 4];
+        let image = |i: usize| paths[i].to_string_lossy().contains('a');
+        let same = |a: usize, b: usize| image(a) == image(b);
 
         let groups = group_by_content(&paths, &hashes, &same, &no_progress);
         assert_eq!(groups, vec![vec![1, 0], vec![3, 2]], "shortest name keeps");

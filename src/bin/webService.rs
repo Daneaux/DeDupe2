@@ -3,9 +3,6 @@ use axum::Router;
 /// Port used when neither `--port` nor `$DEDUPE2_PORT` is given.
 const DEFAULT_PORT: u16 = 3000;
 
-/// How often the scan cache is written to disk while the server runs.
-const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -23,21 +20,12 @@ async fn main() {
         }
     };
 
+    // Opens the hash database (every result is written as it arrives, so
+    // there is nothing to save on exit), imports the old scan cache once,
+    // and settles moves an earlier run left unfinished.
     let state = dedupe2::web::AppState::persistent();
 
-    // Autosave: the scan cache is dirty after every scan that learned
-    // something new; write it periodically so a restart keeps the knowledge.
-    let autosave = state.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(AUTOSAVE_EVERY);
-        loop {
-            ticker.tick().await;
-            let state = autosave.clone();
-            let _ = tokio::task::spawn_blocking(move || state.persist()).await;
-        }
-    });
-
-    let app: Router = dedupe2::web::app_with_state(state.clone());
+    let app: Router = dedupe2::web::app_with_state(state);
 
     // Loopback only: the UI moves files on disk and must never be reachable
     // from other machines.
@@ -53,8 +41,7 @@ async fn main() {
             result.unwrap();
         }
         _ = tokio::signal::ctrl_c() => {
-            tracing::info!("shutting down — persisting scan cache");
-            state.persist();
+            tracing::info!("shutting down");
         }
     }
 }

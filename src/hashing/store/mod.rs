@@ -9,7 +9,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
@@ -203,6 +203,17 @@ pub struct Coverage {
     pub full: usize,
     pub dated: usize,
     pub decoded: usize,
+}
+
+/// Row counts (see [`Store::counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreCounts {
+    /// Live (not deleted) locations.
+    pub locations: usize,
+    pub contents: usize,
+    pub events: usize,
+    /// Events of an interrupted run, not yet reconciled.
+    pub pending: usize,
 }
 
 /// The store-level verdict on deleting a purgatory file. The caller must
@@ -1409,6 +1420,90 @@ impl Store {
                 &state_str(LocationState::Deleted),
             )
         })
+    }
+
+    // ---- housekeeping ----------------------------------------------------
+
+    /// Drop the row of a file that vanished from disk without us (its path
+    /// is about to be reused by a move), when nothing else refers to it: it
+    /// is `Present` or `Gone`, has no events, and is nobody's keeper.
+    /// Returns whether the row was dropped; a referenced row is kept.
+    pub fn forget(&self, location: LocationId) -> Result<bool> {
+        self.write(|tx| {
+            let row = require_location(tx, location)?;
+            if !matches!(row.state, LocationState::Present | LocationState::Gone) {
+                return Ok(false);
+            }
+            let referenced: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE location_id = ?1 OR keeper_id = ?1) \
+                 OR EXISTS (SELECT 1 FROM locations WHERE keeper_id = ?1)",
+                [location],
+                |r| r.get(0),
+            )?;
+            if referenced {
+                return Ok(false);
+            }
+            tx.execute("DELETE FROM locations WHERE id = ?1", [location])?;
+            Ok(true)
+        })
+    }
+
+    /// Row counts, for the Settings tab.
+    pub fn counts(&self) -> Result<StoreCounts> {
+        let conn = self.lock();
+        let count = |sql: &str| -> Result<usize> {
+            Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
+        };
+        Ok(StoreCounts {
+            locations: count("SELECT COUNT(*) FROM locations WHERE state <> 'deleted'")?,
+            contents: count("SELECT COUNT(*) FROM contents")?,
+            events: count("SELECT COUNT(*) FROM events")?,
+            pending: count("SELECT COUNT(*) FROM events WHERE status = 'pending'")?,
+        })
+    }
+
+    /// The database file, `None` for an in-memory store.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.lock()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Fold the write-ahead log into the database file. Writes are durable
+    /// without this; it only tidies the files on disk.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.lock()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Write a consistent copy of the whole database to `path`, which must
+    /// not exist yet (its folder is created).
+    pub fn backup_to(&self, path: &Path) -> Result<()> {
+        if path.exists() {
+            return refused(format!("{} already exists", path.display()));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StoreError::Refused(format!("{}: {e}", parent.display())))?;
+        }
+        let target = path
+            .to_str()
+            .ok_or_else(|| StoreError::Refused(format!("{} is not UTF-8", path.display())))?;
+        self.lock().execute("VACUUM INTO ?1", [target])?;
+        Ok(())
+    }
+
+    /// Copy the database to `path` ([`Store::backup_to`]) and continue
+    /// there: every later read and write uses the copy. The old file is
+    /// left as it was.
+    pub fn move_to(&self, path: &Path) -> Result<()> {
+        self.backup_to(path)?;
+        let mut fresh = Connection::open(path)?;
+        schema::prepare(&mut fresh)?;
+        *self.lock() = fresh;
+        Ok(())
     }
 
     // ---- legacy import --------------------------------------------------

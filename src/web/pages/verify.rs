@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
 use crate::filemover::{plan_rehome, rehome_verified, RehomeOutcome};
-use crate::scanner::compare::{verify_tree_dates_cached, VerifyOutcome};
+use crate::scanner::compare::{verify_tree_dates, VerifyOutcome};
 use crate::web::common::{require_dir, sse_stream, to_string, Msg, DEFAULT_FORMAT};
 use crate::web::AppState;
 
@@ -99,7 +99,7 @@ async fn verify_run(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, 0);
-        match verify_tree_dates_cached(&root, &state.cache, &progress) {
+        match verify_tree_dates(&root, &state.hashing, &progress) {
             Ok(outcome) => {
                 let html = render_verify(&outcome, &root_str);
                 let _ = done_tx.send(Msg::Done(html));
@@ -205,10 +205,10 @@ async fn verify_rehome(
         };
         progress(0, mismatches.len());
         let plans = plan_rehome(&mismatches, &root, &format);
-        let outcome = rehome_verified(&plans, &progress);
+        let outcome = rehome_verified(&plans, &state.hashing, &progress);
 
         // Prove it: re-verify the tree after the re-home.
-        let reverified = match verify_tree_dates_cached(&root, &state.cache, &progress) {
+        let reverified = match verify_tree_dates(&root, &state.hashing, &progress) {
             Ok(v) => v,
             Err(e) => {
                 let _ = done_tx.send(Msg::Error(e.to_string()));

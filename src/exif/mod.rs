@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::SystemTime;
 
-use crate::Progress;
 use nom_exif::{read_metadata, ExifTag, Metadata, TrackInfoTag};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -428,66 +427,13 @@ fn xmp_timestamp(value: &str) -> Option<CreationDate> {
     }))
 }
 
-/// Resolve creation dates for a whole scan: in-process readers per file
-/// (each with its own stall timeout), one batched exiftool subprocess for
-/// whatever the readers could not date, and the folder-name proxy last.
-/// Exactly one exiftool process is spawned no matter how many files fail
-/// the in-process readers.
-pub fn creation_dates_batch(paths: &[PathBuf], progress: Progress) -> Vec<CreationDate> {
-    use rayon::prelude::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let total = paths.len();
-    let done = AtomicUsize::new(0);
-    let mut dates: Vec<CreationDate> = paths
-        .par_iter()
-        .map(|path| {
-            let date = date_with_timeout(
-                path,
-                EXIF_TIMEOUT,
-                creation_date_readers,
-                CreationDate::Unknown,
-            );
-            // Report as each file resolves so the UI moves during the (slow)
-            // reader pass — not only after the whole pass has finished.
-            progress(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            date
-        })
-        .collect();
-
-    let mut unresolved: Vec<usize> = Vec::new();
-    for (i, date) in dates.iter().enumerate() {
-        if *date == CreationDate::Unknown {
-            unresolved.push(i);
-        }
-    }
-
-    if !unresolved.is_empty() {
-        let paths_to_ask: Vec<PathBuf> = unresolved.iter().map(|&i| paths[i].clone()).collect();
-        if let Ok(map) = exiftool_dates_batch_with_timeout(&paths_to_ask) {
-            for &i in &unresolved {
-                if let Some(date) = map.get(&paths[i]) {
-                    dates[i] = date.clone();
-                }
-            }
-        }
-    }
-
-    for &i in &unresolved {
-        if dates[i] == CreationDate::Unknown {
-            dates[i] = folder_proxy_date(&paths[i]).unwrap_or(CreationDate::Unknown);
-        }
-    }
-
-    dates
-}
-
 const EXIFTOOL_BATCH_MAX_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// One exiftool process for every undated file, guarded by an overall
-/// timeout (a hung binary must never freeze the scan; files fall back to
-/// the folder proxy).
-fn exiftool_dates_batch_with_timeout(
+/// One exiftool process for every file the in-process readers couldn't
+/// date (see `HashService::capture_dates`, which stores the answers),
+/// guarded by an overall timeout (a hung binary must never freeze the scan;
+/// files fall back to the folder proxy).
+pub(crate) fn exiftool_dates_batch_with_timeout(
     paths: &[PathBuf],
 ) -> Result<HashMap<PathBuf, CreationDate>, ()> {
     let owned: Vec<PathBuf> = paths.to_vec();
@@ -521,8 +467,14 @@ fn exiftool_dates_batch(paths: &[PathBuf]) -> Result<HashMap<PathBuf, CreationDa
         return Ok(HashMap::new());
     }
 
-    let argsfile =
-        std::env::temp_dir().join(format!("dedupe2-exiftool-{}.args", std::process::id()));
+    // One argsfile per batch: concurrent batches in one process must not
+    // share (and clobber) a file.
+    static BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let batch = BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let argsfile = std::env::temp_dir().join(format!(
+        "dedupe2-exiftool-{}-{batch}.args",
+        std::process::id()
+    ));
     let mut f = std::fs::File::create(&argsfile).map_err(|_| ())?;
     for opt in [
         "-q",

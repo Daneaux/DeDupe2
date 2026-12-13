@@ -12,7 +12,7 @@ use axum::Router;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
-use crate::scanner::compare::{compare_sets_cached, SetComparison};
+use crate::scanner::compare::{compare_sets, SetComparison};
 use crate::web::common::{
     parse_paths, require_dir, require_disjoint_trees, sse_stream, to_string, Msg,
 };
@@ -107,10 +107,10 @@ async fn sets_run(
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        let before = crate::scanner::cache::lock(&state.cache).stats();
-        match compare_sets_cached(&a, &candidates, &state.cache, &progress) {
+        let before = state.hashing.stats();
+        match compare_sets(&a, &candidates, &state.hashing, &progress) {
             Ok(cmp) => {
-                let after = crate::scanner::cache::lock(&state.cache).stats();
+                let after = state.hashing.stats();
                 let cache_reused = after.reused.saturating_sub(before.reused);
                 let cache_computed = after.computed.saturating_sub(before.computed);
                 let html = render_sets(&cmp, &a_str, cache_reused, cache_computed);

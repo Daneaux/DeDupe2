@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use super::dates::destination_for;
+use super::journal::Journal;
 use super::naming::NameRegistry;
 use super::outcome::BatchOutcome;
-use super::safe_fs::transfer_into;
-use super::{Operation, Progress};
+use super::Progress;
 use crate::exif::CreationDate;
+use crate::hashing::moves::MoveOp;
+use crate::hashing::HashService;
 
 /// A verified re-home plan for one mismatched file: move it from where it
 /// sits to the folder its EXIF date implies.
@@ -37,7 +39,12 @@ pub fn plan_rehome(mismatches: &[(PathBuf, String)], root: &Path, format: &str) 
 /// verify the destination is byte-identical to the source, and only then
 /// remove the source. Any failure leaves the source untouched. Identical
 /// names at the destination are auto-renamed, never overwritten.
-pub fn rehome_verified(plans: &[RehomePlan], progress: Progress) -> BatchOutcome {
+pub fn rehome_verified(
+    plans: &[RehomePlan],
+    hashing: &HashService,
+    progress: Progress,
+) -> BatchOutcome {
+    let journal = Journal::new(hashing, "rehome");
     let mut outcome = BatchOutcome::planned(plans.len());
     let mut names = NameRegistry::new();
 
@@ -54,7 +61,15 @@ pub fn rehome_verified(plans: &[RehomePlan], progress: Progress) -> BatchOutcome
             continue;
         };
 
-        outcome.record(transfer_into(&plan.path, dir, &mut names, Operation::Move));
+        let reason = format!("misfiled: its capture date is {}", plan.exif_date);
+        outcome.record(journal.place_into(
+            &plan.path,
+            dir,
+            &mut names,
+            MoveOp::Rehome,
+            None,
+            &reason,
+        ));
     }
 
     outcome

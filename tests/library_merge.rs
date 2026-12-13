@@ -3,6 +3,11 @@ use std::path::{Path, PathBuf};
 
 use dedupe2::filemover::{merge_libraries, preview_merge, MergeOutcome, Operation};
 
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
+
 /// Read a real sample image from the checked-in TestImages set.
 fn sample(rel: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -90,6 +95,8 @@ fn dedupe_with_64kb_encoded_image_data_and_merge() {
         &destination,
         Some(&purgatory),
         Operation::Move,
+        &hashing(),
+        &|_, _| {},
     )
     .unwrap();
 
@@ -156,6 +163,8 @@ fn purgatory_defaults_to_source_tree_root() {
         &destination,
         None,
         Operation::Move,
+        &hashing(),
+        &|_, _| {},
     )
     .unwrap();
 
@@ -185,7 +194,14 @@ fn preview_merge_reports_groups_without_moving_files() {
     write_file(&lib_b, "2004/05-12/vacation-photo.jpg", &jpeg_exif);
     write_file(&lib_a, "2004/06-01/dinner.heic", &heic);
 
-    let plan = preview_merge(&[lib_a.clone(), lib_b.clone()], &destination, None).unwrap();
+    let plan = preview_merge(
+        &[lib_a.clone(), lib_b.clone()],
+        &destination,
+        None,
+        &hashing(),
+        &|_, _| {},
+    )
+    .unwrap();
 
     // Three files share the JPEG group, one is a unique HEIC.
     assert_eq!(plan.duplicate_groups.len(), 1);

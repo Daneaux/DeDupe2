@@ -5,7 +5,7 @@
   <div class="panel-toolbar">
     <div class="toolbar-title">
       <h2>Settings</h2>
-      <span class="subtitle">Where the scan cache lives. Everything the app learns about your files — hashes, perceptual hashes, pixel keys, dates — survives restarts in this file.</span>
+      <span class="subtitle">Where the hash database lives. Everything the app learns about your files — hashes, perceptual hashes, dates — and the log of every move it made are written to this file as they happen.</span>
     </div>
   </div>
 
@@ -16,21 +16,29 @@
   <div class="merge-summary">
     <div class="summary-stat">
       <span class="summary-value">{{ cached_files }}</span>
-      <span class="summary-label">files cached</span>
+      <span class="summary-label">files known</span>
+    </div>
+    <div class="summary-stat">
+      <span class="summary-value">{{ contents }}</span>
+      <span class="summary-label">distinct contents</span>
+    </div>
+    <div class="summary-stat">
+      <span class="summary-value">{{ events }}</span>
+      <span class="summary-label">logged moves</span>
+    </div>
+    <div class="summary-stat">
+      <span class="summary-value">{{ pending }}</span>
+      <span class="summary-label">unfinished moves</span>
     </div>
     <div class="summary-stat">
       <span class="summary-value">{% if let Some(bytes) = cache_disk_bytes %}{{ bytes }}{% else %}—{% endif %}</span>
       <span class="summary-label">bytes on disk</span>
     </div>
-    <div class="summary-stat">
-      <span class="summary-value">{% if cache_dirty %}yes{% else %}no{% endif %}</span>
-      <span class="summary-label">unsaved changes</span>
-    </div>
   </div>
 
   <form method="post" action="/settings/save">
     <label class="field">
-      <span>Cache file path</span>
+      <span>Database file path</span>
       <input type="text" name="cache_path" value="{{ cache_path }}" placeholder="{{ default_cache_path }}" />
       <span class="hint">
         Current: <code>{{ cache_path }}</code><br />
@@ -40,22 +48,23 @@
       </span>
     </label>
     <div class="modal-actions">
-      <button type="submit" class="btn btn-primary">Save cache location</button>
+      <button type="submit" class="btn btn-primary">Move database</button>
     </div>
-    <p class="hint">Saving moves the current cache (all learned hashes/dates) to the new file and writes future scans there. An existing file at the new path is replaced.</p>
+    <p class="hint">Copies the database (everything learned, and the move log) to the new file and uses it from now on. The new path must not exist yet; the old file is left in place.</p>
   </form>
 
   <form method="post" action="/settings/flush">
     <div class="modal-actions">
-      <button type="submit" class="btn btn-small btn-secondary">Write cache now</button>
+      <button type="submit" class="btn btn-small btn-secondary">Tidy database files</button>
     </div>
+    <p class="hint">Every result is written as soon as it is known; this only folds the write-ahead log into the database file.</p>
   </form>
 
-  <form method="post" action="/settings/clear" onsubmit="return confirm('Clear the scan cache and delete its file? All learned hashes and dates will be recomputed on the next scan.');">
+  <form method="post" action="/settings/clear" onsubmit="return confirm('Clear the database? All learned hashes and dates will be recomputed on the next scan, and the log of past moves is forgotten (files in purgatory can then no longer be deleted from the app).');">
     <div class="modal-actions">
-      <button type="submit" class="btn btn-small btn-secondary">Clear cache</button>
+      <button type="submit" class="btn btn-small btn-secondary">Clear database</button>
     </div>
-    <p class="hint">Deletes the cached knowledge (not your photos). The next scans recompute from scratch.</p>
+    <p class="hint">Forgets the learned knowledge and the move log (not your photos). The next scans recompute from scratch.</p>
   </form>
 </section>
 {% endblock %}

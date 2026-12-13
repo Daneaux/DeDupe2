@@ -12,7 +12,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::Router;
 use tower_http::services::ServeDir;
 
-pub use state::AppState;
+pub use state::{default_cache_path, legacy_snapshot_path, AppState, StartupReport};
 
 /// The full app over throwaway in-memory state.
 pub fn app() -> Router {

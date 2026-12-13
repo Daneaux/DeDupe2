@@ -12,7 +12,7 @@ use axum::Router;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
-use crate::filemover::{destination_for, organize_into_destination_with_progress, Operation};
+use crate::filemover::{destination_for, organize_into_destination, Operation};
 use crate::web::common::{
     dated_from_form, parse_carried_dates, parse_paths, require_dir, resolved_path, sse_stream,
     to_string, truncate_rows, Msg, DEFAULT_FORMAT,
@@ -142,9 +142,9 @@ async fn organize_scan(
             }
         };
         progress(0, files.len());
-        let before = crate::scanner::cache::lock(&state.cache).stats();
-        let dates = crate::scanner::cache::creation_dates_cached(&state.cache, &files, &progress);
-        let after = crate::scanner::cache::lock(&state.cache).stats();
+        let before = state.hashing.stats();
+        let dates = state.hashing.creation_dates(&files, &progress);
+        let after = state.hashing.stats();
         let cache_reused = after.reused.saturating_sub(before.reused);
         let cache_computed = after.computed.saturating_sub(before.computed);
         let dated: Vec<crate::scanner::compare::DatedOriginal> = files
@@ -208,6 +208,7 @@ async fn organize_scan(
 }
 
 async fn organize_run(
+    State(state): State<AppState>,
     Form(form): Form<OrganizeRunForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let files = parse_paths(&form.files);
@@ -239,12 +240,13 @@ async fn organize_run(
         };
         progress(0, files.len());
 
-        let dated = dated_from_form(&files, &carried, &carried_unknown);
-        let outcome = organize_into_destination_with_progress(
+        let dated = dated_from_form(&files, &carried, &carried_unknown, &state.hashing);
+        let outcome = organize_into_destination(
             &dated,
             Path::new(&destination),
             &format,
             op,
+            &state.hashing,
             &progress,
         );
 

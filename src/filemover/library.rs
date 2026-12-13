@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::duplicates::confirmed_groups;
+use super::journal::{op_for, Journal};
 use super::naming::{file_name, NameRegistry};
-use super::safe_fs::relocate_file;
 use super::{FileMoverError, Operation, Progress};
+use crate::hashing::moves::MoveOp;
+use crate::hashing::HashService;
 use crate::image_reader::is_supported_image;
 
 #[derive(Debug)]
@@ -19,6 +21,9 @@ pub struct MergeOutcome {
 pub struct MovePlan {
     pub source: PathBuf,
     pub target: PathBuf,
+    /// For a duplicate headed to purgatory: where its proven-identical
+    /// keeper will be once the plan's other moves are done.
+    pub keeper: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -40,40 +45,31 @@ struct SourceFile {
     rel: PathBuf,
 }
 
+/// What [`merge_libraries`] would do, without touching any file.
 pub fn preview_merge(
     sources: &[PathBuf],
     destination: &Path,
     purgatory: Option<&Path>,
-) -> Result<MergePlan, FileMoverError> {
-    preview_merge_with_progress(sources, destination, purgatory, &|_, _| {})
-}
-
-pub fn preview_merge_with_progress(
-    sources: &[PathBuf],
-    destination: &Path,
-    purgatory: Option<&Path>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<MergePlan, FileMoverError> {
-    plan_merge(sources, destination, purgatory, progress)
+    plan_merge(sources, destination, purgatory, hashing, progress)
 }
 
+/// Merge the libraries: each group's keeper and every unique file go to
+/// the destination (journaled transfers), the keeper's proven duplicates go
+/// to purgatory (journaled purges naming the keeper at its new place).
+/// With [`Operation::Copy`] everything is copied instead.
 pub fn merge_libraries(
     sources: &[PathBuf],
     destination: &Path,
     purgatory: Option<&Path>,
     op: Operation,
-) -> Result<MergeOutcome, FileMoverError> {
-    merge_libraries_with_progress(sources, destination, purgatory, op, &|_, _| {})
-}
-
-pub fn merge_libraries_with_progress(
-    sources: &[PathBuf],
-    destination: &Path,
-    purgatory: Option<&Path>,
-    op: Operation,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<MergeOutcome, FileMoverError> {
-    let plan = plan_merge(sources, destination, purgatory, progress)?;
+    let plan = plan_merge(sources, destination, purgatory, hashing, progress)?;
+    let journal = Journal::new(hashing, "merge-libraries");
 
     let moved_total = plan.duplicate_groups.len()
         + plan
@@ -86,21 +82,42 @@ pub fn merge_libraries_with_progress(
     let mut kept = Vec::new();
     let mut purged = Vec::new();
     let mut done = 0usize;
+    let transfer = op_for(op, MoveOp::Transfer);
 
     for group in &plan.duplicate_groups {
-        relocate_file(&group.kept.source, &group.kept.target, op)?;
+        journal.place(
+            &group.kept.source,
+            &group.kept.target,
+            transfer,
+            None,
+            "library merge: keeper",
+        )?;
         done += 1;
         progress(done, moved_total);
         kept.push(group.kept.target.clone());
         for p in &group.purged {
-            relocate_file(&p.source, &p.target, op)?;
+            let keeper = (op == Operation::Move).then_some(group.kept.target.as_path());
+            let reason = format!("proven duplicate of {}", group.kept.target.display());
+            journal.place(
+                &p.source,
+                &p.target,
+                op_for(op, MoveOp::Purge),
+                keeper,
+                &reason,
+            )?;
             done += 1;
             progress(done, moved_total);
             purged.push(p.target.clone());
         }
     }
     for u in &plan.uniques {
-        relocate_file(&u.source, &u.target, op)?;
+        journal.place(
+            &u.source,
+            &u.target,
+            transfer,
+            None,
+            "library merge: unique",
+        )?;
         done += 1;
         progress(done, moved_total);
         kept.push(u.target.clone());
@@ -113,6 +130,7 @@ fn plan_merge(
     sources: &[PathBuf],
     destination: &Path,
     purgatory: Option<&Path>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<MergePlan, FileMoverError> {
     let purgatory = match purgatory {
@@ -128,7 +146,7 @@ fn plan_merge(
 
     let paths: Vec<PathBuf> = all.iter().map(|f| f.path.clone()).collect();
     // Only files with proven-identical content form a duplicate group.
-    let groups = confirmed_groups(&paths, progress);
+    let groups = confirmed_groups(&paths, hashing, progress);
 
     let canonical = canonical_folders(&all);
 
@@ -147,6 +165,7 @@ fn plan_merge(
             uniques.push(MovePlan {
                 source: kept_source,
                 target: kept_target,
+                keeper: None,
             });
         } else {
             let purged = group[1..]
@@ -154,12 +173,14 @@ fn plan_merge(
                 .map(|&i| MovePlan {
                     source: all[i].path.clone(),
                     target: purg_target(&all[i], &purgatory, &mut purg_names),
+                    keeper: Some(kept_target.clone()),
                 })
                 .collect();
             duplicate_groups.push(DuplicateGroup {
                 kept: MovePlan {
                     source: kept_source,
                     target: kept_target,
+                    keeper: None,
                 },
                 purged,
             });

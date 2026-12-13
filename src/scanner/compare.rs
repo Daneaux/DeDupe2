@@ -1,13 +1,11 @@
-use std::collections::HashMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rayon::prelude::*;
-
-use crate::exif::{creation_dates_batch, CreationDate};
+use crate::exif::CreationDate;
+use crate::hashing::{HashService, Proof};
 use crate::image_reader::collect_image_files;
 use crate::scanner::scan::{scan_trees, TreeSnapshot};
+use crate::Progress;
 
 #[derive(Debug)]
 pub struct Comparison {
@@ -35,43 +33,16 @@ pub struct DatedOriginal {
     pub creation_date: CreationDate,
 }
 
-pub fn compare_folders(a: &Path, b: &Path) -> Result<Comparison, Box<dyn std::error::Error>> {
-    compare_folders_with_progress(a, b, &|_, _| {})
-}
-
-/// Fast scan: 64kb encoded-image-data hash only. EXIF is a separate,
-/// explicit pass (see `scan_exif_with_progress`).
-pub fn compare_folders_with_progress(
+/// Fast scan of two trees: the 64 KB image-data hash only (through the
+/// hashing service, so unchanged files are not read again). EXIF is a
+/// separate, explicit pass (see [`HashService::creation_dates`]).
+pub fn compare_folders(
     a: &Path,
     b: &Path,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<Comparison, Box<dyn std::error::Error>> {
-    compare_folders_inner(a, b, None, progress)
-}
-
-/// `compare_folders_with_progress` through the hierarchical scan cache: a
-/// repeated scan of the same tree reuses every shallow hash it can.
-pub fn compare_folders_cached(
-    a: &Path,
-    b: &Path,
-    cache: &std::sync::Mutex<crate::scanner::cache::ScanCache>,
-    progress: Progress,
-) -> Result<Comparison, Box<dyn std::error::Error>> {
-    compare_folders_inner(a, b, Some(cache), progress)
-}
-
-fn compare_folders_inner(
-    a: &Path,
-    b: &Path,
-    cache: Option<&std::sync::Mutex<crate::scanner::cache::ScanCache>>,
-    progress: Progress,
-) -> Result<Comparison, Box<dyn std::error::Error>> {
-    let trees = scan_trees(
-        &[a.to_path_buf(), b.to_path_buf()],
-        64 * 1024,
-        cache,
-        progress,
-    )?;
+    let trees = scan_trees(&[a.to_path_buf(), b.to_path_buf()], hashing, progress)?;
     Ok(compare_snapshots(&trees[0], &trees[1]))
 }
 
@@ -141,30 +112,6 @@ pub fn compare_snapshots(a: &TreeSnapshot, b: &TreeSnapshot) -> Comparison {
     }
 }
 
-/// Resolve EXIF capture dates (DateTimeOriginal, then CreateDate, else
-/// Unknown) for the given paths, in parallel.
-pub fn scan_exif(paths: &[PathBuf]) -> Vec<DatedOriginal> {
-    scan_exif_with_progress(paths, &|_, _| {})
-}
-
-pub fn scan_exif_with_progress(paths: &[PathBuf], progress: Progress) -> Vec<DatedOriginal> {
-    // Dates are resolved in one pass: in-process readers per file, a single
-    // batched exiftool subprocess for the undatable remainder, then folder
-    // proxies (see creation_dates_batch).
-    let dates = creation_dates_batch(paths, progress);
-    paths
-        .iter()
-        .zip(dates)
-        .map(|(path, creation_date)| DatedOriginal {
-            path: path.clone(),
-            creation_date,
-        })
-        .collect()
-}
-
-use crate::Progress;
-use std::collections::HashSet;
-
 /// Per-candidate-tree counts against the destination set A and the other
 /// candidate trees.
 #[derive(Debug)]
@@ -204,39 +151,13 @@ pub struct SetComparison {
 pub fn compare_sets(
     a: &Path,
     candidates: &[PathBuf],
-) -> Result<SetComparison, Box<dyn std::error::Error>> {
-    compare_sets_with_progress(a, candidates, &|_, _| {})
-}
-
-pub fn compare_sets_with_progress(
-    a: &Path,
-    candidates: &[PathBuf],
-    progress: Progress,
-) -> Result<SetComparison, Box<dyn std::error::Error>> {
-    compare_sets_inner(a, candidates, None, progress)
-}
-
-/// `compare_sets_with_progress` through the hierarchical scan cache, so a
-/// tree already hashed by the compare-folders tab is reused here too.
-pub fn compare_sets_cached(
-    a: &Path,
-    candidates: &[PathBuf],
-    cache: &std::sync::Mutex<crate::scanner::cache::ScanCache>,
-    progress: Progress,
-) -> Result<SetComparison, Box<dyn std::error::Error>> {
-    compare_sets_inner(a, candidates, Some(cache), progress)
-}
-
-fn compare_sets_inner(
-    a: &Path,
-    candidates: &[PathBuf],
-    cache: Option<&std::sync::Mutex<crate::scanner::cache::ScanCache>>,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<SetComparison, Box<dyn std::error::Error>> {
     let mut roots = Vec::with_capacity(candidates.len() + 1);
     roots.push(a.to_path_buf());
     roots.extend(candidates.iter().cloned());
-    let trees = scan_trees(&roots, 64 * 1024, cache, progress)?;
+    let trees = scan_trees(&roots, hashing, progress)?;
     let a_tree = &trees[0];
 
     let mut a_set: HashSet<u64> = HashSet::new();
@@ -330,9 +251,8 @@ pub struct DupPair {
     pub b: PathBuf,
 }
 
-/// A pair that deep scanning rejected as NOT duplicates, with the layer of
-/// evidence that disagreed (movies: full payload hashes, printed verbatim;
-/// stills: decoded pixels).
+/// A pair that deep scanning rejected as NOT proven duplicates, with why
+/// ([`CONTENT_DIFFERS`] or [`NOT_PROVEN_UNREADABLE`]).
 #[derive(Debug)]
 pub struct RemovedPair {
     pub a: PathBuf,
@@ -363,48 +283,48 @@ pub struct DeepScanOutcome {
     pub removed: Vec<RemovedPair>,
 }
 
-pub fn deep_scan_pairs(pairs: &[DupPair]) -> DeepScanOutcome {
-    deep_scan_pairs_with_progress(pairs, &|_, _| {})
-}
+/// Why a deep scan removes a pair whose files differ.
+pub const CONTENT_DIFFERS: &str = "content differs";
+/// Why a deep scan removes a pair it could not decide: never confirmed.
+pub const NOT_PROVEN_UNREADABLE: &str = "not proven: unreadable";
 
-/// `deep_scan_pairs_with_progress` through the hierarchical scan cache: full
-/// byte/content hashes and decoded pixel keys are computed once per file and
-/// reused by later passes (and later deep scans).
-pub fn deep_scan_pairs_cached(
+/// Re-verify each duplicate pair by its full content: the hashing service's
+/// full results for both files (one read per file, ever) and its proof
+/// ([`HashService::prove`]: identical bytes, or identical image data with
+/// only metadata differing). Only a proven match counts: a pair with a file
+/// that can't be fully read is removed, never confirmed.
+pub fn deep_scan_pairs(
     pairs: &[DupPair],
-    cache: &std::sync::Mutex<crate::scanner::cache::ScanCache>,
+    hashing: &HashService,
     progress: Progress,
 ) -> DeepScanOutcome {
-    deep_scan_pairs_inner(pairs, Some(cache), progress)
-}
-
-/// Re-verify each duplicate pair against its full content: exact file bytes,
-/// a complete encoded-image-data hash (all scan data for stills, the whole
-/// `mdat` payload for movies), and finally fully decoded pixels for stills.
-/// Only a proven match counts: a pair that cannot be fully read or decoded
-/// (or whose check panics) is reported as removed, never as a duplicate.
-pub fn deep_scan_pairs_with_progress(pairs: &[DupPair], progress: Progress) -> DeepScanOutcome {
-    deep_scan_pairs_inner(pairs, None, progress)
-}
-
-fn deep_scan_pairs_inner(
-    pairs: &[DupPair],
-    cache: Option<&std::sync::Mutex<crate::scanner::cache::ScanCache>>,
-    progress: Progress,
-) -> DeepScanOutcome {
-    let total = pairs.len();
-    let done = AtomicUsize::new(0);
-
+    // Every distinct file once, in one parallel batch.
+    let mut index: HashMap<&Path, usize> = HashMap::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for pair in pairs {
+        for path in [&pair.a, &pair.b] {
+            index.entry(path.as_path()).or_insert_with(|| {
+                files.push(path.clone());
+                files.len() - 1
+            });
+        }
+    }
+    let fulls = hashing.full_batch(&files, progress);
     let verdicts: Vec<Option<String>> = pairs
-        .par_iter()
+        .iter()
         .map(|pair| {
-            let verdict = catch_unwind(AssertUnwindSafe(|| match cache {
-                Some(cache) => is_true_duplicate_cached(cache, &pair.a, &pair.b),
-                None => is_true_duplicate(&pair.a, &pair.b),
-            }))
-            .unwrap_or_else(|_| Some("deep check crashed: not proven identical".to_string()));
-            progress(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            verdict
+            let (a, b) = (
+                &fulls[index[pair.a.as_path()]],
+                &fulls[index[pair.b.as_path()]],
+            );
+            match (a, b) {
+                (Ok(a), Ok(b)) => match hashing.prove(a, b) {
+                    Ok(Proof::Same) => None,
+                    Ok(Proof::Different) => Some(CONTENT_DIFFERS.to_string()),
+                    Err(e) => Some(format!("{NOT_PROVEN_UNREADABLE} ({e})")),
+                },
+                _ => Some(NOT_PROVEN_UNREADABLE.to_string()),
+            }
         })
         .collect();
 
@@ -460,160 +380,6 @@ fn deep_scan_pairs_inner(
         confirmed_b,
         confirmed,
         removed,
-    }
-}
-
-/// `None` when the pair is a confirmed duplicate; `Some(reason)` when it is
-/// not (the removal reason describes which level of evidence disagreed).
-/// Cache-backed `is_true_duplicate`: every full hash and pixel key is
-/// computed once per file and reused afterwards.
-fn is_true_duplicate_cached(
-    cache: &std::sync::Mutex<crate::scanner::cache::ScanCache>,
-    a: &Path,
-    b: &Path,
-) -> Option<String> {
-    verdict(content_match_cached(cache, a, b))
-}
-
-/// [`content_match`] through the scan cache: the same layers, with every
-/// full hash and pixel key computed once per file.
-pub fn content_match_cached(
-    cache: &std::sync::Mutex<crate::scanner::cache::ScanCache>,
-    a: &Path,
-    b: &Path,
-) -> ContentMatch {
-    use crate::image_reader::is_video;
-    use crate::scanner::cache::{full_bytes_cached, full_content_cached, pixel_cached};
-
-    let (ha, hb) = (
-        full_bytes_cached(cache, a).ok(),
-        full_bytes_cached(cache, b).ok(),
-    );
-    if let (Some(ha), Some(hb)) = (ha, hb) {
-        if ha == hb {
-            return ContentMatch::Same;
-        }
-    }
-
-    let (ca, cb) = (
-        full_content_cached(cache, a).ok(),
-        full_content_cached(cache, b).ok(),
-    );
-    match (ca, cb) {
-        (Some(ha), Some(hb)) => {
-            if ha == hb {
-                return ContentMatch::Same;
-            }
-            if is_video(a) || is_video(b) {
-                return ContentMatch::Different(format!(
-                    "full video payloads differ (mdat hash {ha:016x} vs {hb:016x})"
-                ));
-            }
-        }
-        _ => return ContentMatch::Unknown,
-    }
-
-    match (pixel_cached(cache, a), pixel_cached(cache, b)) {
-        (Some(pa), Some(pb)) => {
-            if pa == pb {
-                ContentMatch::Same
-            } else {
-                ContentMatch::Different("decoded pixels differ".to_string())
-            }
-        }
-        _ => ContentMatch::Unknown,
-    }
-}
-
-/// Reason a pair is not a proven duplicate, or `None` when it is.
-const NOT_PROVEN: &str =
-    "not proven identical: one file could not be fully read or decoded, so it is treated as unique";
-
-/// Deep-scan verdict: `None` only for a proven duplicate. Undecidable pairs
-/// are rejected like false positives — nothing may be purged on a guess.
-fn verdict(m: ContentMatch) -> Option<String> {
-    match m {
-        ContentMatch::Same => None,
-        ContentMatch::Different(reason) => Some(reason),
-        ContentMatch::Unknown => Some(NOT_PROVEN.to_string()),
-    }
-}
-
-/// Result of comparing two files' full content.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContentMatch {
-    /// Proven the same: identical bytes, identical full image data, or
-    /// identical decoded pixels.
-    Same,
-    /// Proven different, with the evidence.
-    Different(String),
-    /// Could not be decided: one side could not be read or decoded.
-    Unknown,
-}
-
-/// Compare two files by full content, never by a prefix. Layers, cheapest
-/// first: exact file bytes; the complete encoded-image-data hash (all scan
-/// data for stills, the whole `mdat` payload for movies — authoritative for
-/// movies); and for stills, fully decoded pixels. Decoder panics count as
-/// undecodable.
-///
-/// Anything that would remove a file must require [`ContentMatch::Same`];
-/// [`ContentMatch::Unknown`] is never evidence of a duplicate.
-pub fn content_match(a: &Path, b: &Path) -> ContentMatch {
-    use crate::image_reader::{hash_all_bytes, hash_image_data_all, is_video, read_image};
-
-    if let (Ok(ha), Ok(hb)) = (hash_all_bytes(a), hash_all_bytes(b)) {
-        if ha == hb {
-            return ContentMatch::Same;
-        }
-    }
-
-    let full = |p: &Path| catch_unwind(AssertUnwindSafe(|| hash_image_data_all(p)));
-    match (full(a), full(b)) {
-        (Ok(Ok(ha)), Ok(Ok(hb))) => {
-            if ha == hb {
-                return ContentMatch::Same;
-            }
-            if is_video(a) || is_video(b) {
-                return ContentMatch::Different(format!(
-                    "full video payloads differ (mdat hash {ha:016x} vs {hb:016x})"
-                ));
-            }
-        }
-        _ => return ContentMatch::Unknown,
-    }
-
-    // Stills with different encoded data can still be the same image in a
-    // different format; the final say is identical decoded pixels.
-    match (
-        catch_unwind(AssertUnwindSafe(|| read_image(a))),
-        catch_unwind(AssertUnwindSafe(|| read_image(b))),
-    ) {
-        (Ok(Ok(ia)), Ok(Ok(ib))) => {
-            if images_equal(&ia, &ib) {
-                ContentMatch::Same
-            } else {
-                ContentMatch::Different("decoded pixels differ".to_string())
-            }
-        }
-        _ => ContentMatch::Unknown,
-    }
-}
-
-fn is_true_duplicate(a: &Path, b: &Path) -> Option<String> {
-    verdict(content_match(a, b))
-}
-
-fn images_equal(a: &crate::image_reader::ImageData, b: &crate::image_reader::ImageData) -> bool {
-    use crate::image_reader::PixelData;
-
-    if a.width != b.width || a.height != b.height || a.cpp != b.cpp {
-        return false;
-    }
-    match (&a.data, &b.data) {
-        (PixelData::U8(x), PixelData::U8(y)) => x == y,
-        (PixelData::U16(x), PixelData::U16(y)) => x == y,
-        _ => false,
     }
 }
 
@@ -691,45 +457,22 @@ pub struct VerifyOutcome {
     pub files: Vec<VerifiedFile>,
 }
 
-pub fn verify_tree_dates(root: &Path) -> Result<VerifyOutcome, Box<dyn std::error::Error>> {
-    verify_tree_dates_with_progress(root, &|_, _| {})
-}
-
 /// Verify that every file in the destination tree sits in the folder its EXIF
 /// capture date implies. Catches files moved by stale/wrong dates.
-pub fn verify_tree_dates_with_progress(
+pub fn verify_tree_dates(
     root: &Path,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<VerifyOutcome, Box<dyn std::error::Error>> {
-    verify_tree_dates_inner(root, None, progress)
-}
-
-/// `verify_tree_dates_with_progress` through the hierarchical scan cache.
-pub fn verify_tree_dates_cached(
-    root: &Path,
-    cache: &std::sync::Mutex<crate::scanner::cache::ScanCache>,
-    progress: Progress,
-) -> Result<VerifyOutcome, Box<dyn std::error::Error>> {
-    verify_tree_dates_inner(root, Some(cache), progress)
-}
-
-fn verify_tree_dates_inner(
-    root: &Path,
-    cache: Option<&std::sync::Mutex<crate::scanner::cache::ScanCache>>,
-    progress: Progress,
-) -> Result<VerifyOutcome, Box<dyn std::error::Error>> {
-    use crate::exif::{creation_dates_batch, folder_date_of, FolderDate};
+    use crate::exif::{folder_date_of, FolderDate};
 
     let files = collect_image_files(root)?;
     let total = files.len();
 
-    // Dates come from one pass over the tree: in-process readers per file,
-    // a single batched exiftool subprocess for the undatable remainder, then
-    // folder proxies. Each in-process read is still individually time-limited.
-    let dates = match cache {
-        Some(cache) => crate::scanner::cache::creation_dates_cached(cache, &files, progress),
-        None => creation_dates_batch(&files, progress),
-    };
+    // Dates come from one pass over the tree: stored dates, else in-process
+    // readers per file (each time-limited), a single batched exiftool
+    // subprocess for the undatable remainder, then folder proxies.
+    let dates = hashing.creation_dates(&files, progress);
     type Ymd = (u32, u32, u32);
     let classifications: Vec<(Option<Ymd>, Option<FolderDate>)> = files
         .iter()

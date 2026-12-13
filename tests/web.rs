@@ -1049,8 +1049,8 @@ async fn similar_tab_compare_mode_matches_between_two_trees() {
 }
 
 #[tokio::test]
-async fn settings_tab_shows_and_moves_the_cache() {
-    use dedupe2::scanner::cache::ScanCache;
+async fn settings_tab_shows_and_moves_the_database() {
+    use dedupe2::hashing::store::Store;
     use dedupe2::web::{app_with_state, AppState};
 
     let root = tempfile::tempdir().unwrap();
@@ -1080,7 +1080,7 @@ async fn settings_tab_shows_and_moves_the_cache() {
         .unwrap();
     let html = body_string(res.into_body()).await;
     assert!(html.contains("Settings"), "{html}");
-    assert!(html.contains("Cache file path"), "{html}");
+    assert!(html.contains("Database file path"), "{html}");
 
     // Learn something so the cache has content.
     let res = app_with_state(state.clone())
@@ -1096,8 +1096,8 @@ async fn settings_tab_shows_and_moves_the_cache() {
         .unwrap();
     let _ = body_string(res.into_body()).await;
 
-    // Move the cache to a new file via the settings form.
-    let new_cache = root.path().join("store/new-cache.bin");
+    // Move the database to a new file via the settings form.
+    let new_cache = root.path().join("store/hashes.sqlite");
     let res = app_with_state(state.clone())
         .oneshot(form_request(
             "/settings/save",
@@ -1107,13 +1107,45 @@ async fn settings_tab_shows_and_moves_the_cache() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
-    assert!(html.contains("Cache moved to"), "{html}");
+    assert!(html.contains("Database moved to"), "{html}");
     assert_eq!(state.cache_path(), Some(new_cache.clone()));
-    assert!(new_cache.exists(), "cache file written at the new location");
+    assert!(new_cache.exists(), "database written at the new location");
 
-    // The learned knowledge travelled with it.
-    let loaded = ScanCache::load(&new_cache);
-    assert!(loaded.stats().files >= 1, "cache content preserved");
+    // The learned knowledge travelled with it, and the live state uses it.
+    let copy = Store::open(&new_cache).unwrap();
+    assert!(copy.counts().unwrap().locations >= 2, "knowledge preserved");
+    assert_eq!(
+        state
+            .hashing
+            .store()
+            .path()
+            .map(|p| p.canonicalize().unwrap()),
+        Some(new_cache.canonicalize().unwrap())
+    );
+
+    // Moving onto an existing file is refused; nothing is overwritten.
+    let res = app_with_state(state.clone())
+        .oneshot(form_request(
+            "/settings/save",
+            format!(
+                "cache_path={}",
+                urlencode(&a.join("one.jpg").display().to_string())
+            ),
+        ))
+        .await
+        .unwrap();
+    let html = body_string(res.into_body()).await;
+    assert!(html.contains("Could not move the database"), "{html}");
+    assert_eq!(std::fs::read(a.join("one.jpg")).unwrap(), img);
+    assert_eq!(state.cache_path(), Some(new_cache.clone()));
+
+    // "Tidy" only checkpoints: everything was already written.
+    let res = app_with_state(state.clone())
+        .oneshot(form_request("/settings/flush", String::new()))
+        .await
+        .unwrap();
+    let html = body_string(res.into_body()).await;
+    assert!(html.contains("already saved"), "{html}");
 
     // Clearing wipes both memory and file.
     let res = app_with_state(state.clone())
@@ -1121,9 +1153,13 @@ async fn settings_tab_shows_and_moves_the_cache() {
         .await
         .unwrap();
     let html = body_string(res.into_body()).await;
-    assert!(html.contains("Cache cleared"), "{html}");
-    assert!(!new_cache.exists(), "cache file deleted");
-    assert_eq!(dedupe2::scanner::cache::lock(&state.cache).stats().files, 0);
+    assert!(html.contains("Database cleared"), "{html}");
+    assert!(new_cache.exists(), "the database file stays, emptied");
+    assert_eq!(state.hashing.store().counts().unwrap().locations, 0);
+    assert_eq!(
+        Store::open(&new_cache).unwrap().counts().unwrap().locations,
+        0
+    );
 }
 
 #[tokio::test]

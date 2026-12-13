@@ -1,9 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use super::dates::destination_for;
+use super::journal::{Failed, Journal};
 use super::naming::NameRegistry;
-use super::safe_fs::{prune_empty_children, transfer_into, Failed};
-use super::{Operation, Progress};
+use super::purgatory::SIMILAR_CANDIDATE;
+use super::safe_fs::prune_empty_children;
+use super::Progress;
+use crate::hashing::moves::MoveOp;
+use crate::hashing::HashService;
 
 #[derive(Debug)]
 pub struct SwapOutcome {
@@ -24,13 +28,15 @@ pub struct SwapOutcome {
 /// If phase 1 fails, the pair is skipped and nothing moved. If phase 2 fails
 /// the A copy is safe in purgatory and the B copy is untouched, so nothing is
 /// ever lost. Empty folders are pruned afterwards; collisions auto-rename.
-pub fn swap_better_copies_with_progress(
+pub fn swap_better_copies(
     swaps: &[(PathBuf, PathBuf)],
     a_root: &Path,
     b_root: &Path,
     purgatory_root: &Path,
+    hashing: &HashService,
     progress: Progress,
 ) -> SwapOutcome {
+    let journal = SimilarMoves(Journal::new(hashing, "similar-swap"));
     let mut outcome = SwapOutcome {
         planned: swaps.len(),
         swapped: 0,
@@ -46,7 +52,7 @@ pub fn swap_better_copies_with_progress(
     for (i, (a_worse, _)) in swaps.iter().enumerate() {
         progress(i + 1, total);
         let dir = purgatory_dir(a_worse, a_root, purgatory_root);
-        match move_into(a_worse, &dir, &mut names) {
+        match journal.purgatory(a_worse, &dir, &mut names) {
             Ok(_) => {
                 purge_ok[i] = true;
                 outcome.purged += 1;
@@ -67,7 +73,7 @@ pub fn swap_better_copies_with_progress(
                 .push((b_better.clone(), "A path has no parent directory".into()));
             continue;
         };
-        match move_into(b_better, &dir, &mut names) {
+        match journal.keep(b_better, &dir, &mut names) {
             Ok(_) => outcome.swapped += 1,
             Err((path, e)) => outcome
                 .failures
@@ -108,14 +114,16 @@ pub struct DecisionOutcome {
 
 /// Execute per-row decisions from the similar table. Every file move is a
 /// verified copy -> remove; failures leave both copies where they are.
-pub fn apply_similar_decisions_with_progress(
+pub fn apply_similar_decisions(
     decisions: &[(PathBuf, PathBuf, SimilarDecision)],
     a_root: &Path,
     b_root: &Path,
     purgatory_root: &Path,
     format: &str,
+    hashing: &HashService,
     progress: Progress,
 ) -> DecisionOutcome {
+    let journal = SimilarMoves(Journal::new(hashing, "similar-decisions"));
     let mut outcome = DecisionOutcome {
         planned: decisions.len(),
         kept_both: 0,
@@ -133,7 +141,9 @@ pub fn apply_similar_decisions_with_progress(
 
         match decision {
             SimilarDecision::KeepBoth => {
-                let date = crate::exif::creation_date(b_path);
+                let date = hashing
+                    .creation_dates(std::slice::from_ref(b_path), &|_, _| {})
+                    .remove(0);
                 let Some(destination) = destination_for(b_path, &date, a_root, format) else {
                     outcome.failures.push((
                         b_path.clone(),
@@ -145,14 +155,14 @@ pub fn apply_similar_decisions_with_progress(
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| a_root.to_path_buf());
-                match move_into(b_path, &dir, &mut names) {
+                match journal.keep(b_path, &dir, &mut names) {
                     Ok(_) => outcome.kept_both += 1,
                     Err(row) => outcome.failures.push(row),
                 }
             }
             SimilarDecision::PurgatoryBoth => {
                 let mut ok = true;
-                match move_into(a_path, &purgatory_for(a_path, a_root), &mut names) {
+                match journal.purgatory(a_path, &purgatory_for(a_path, a_root), &mut names) {
                     Ok(_) => {}
                     Err(row) => {
                         outcome.failures.push(row);
@@ -160,7 +170,7 @@ pub fn apply_similar_decisions_with_progress(
                     }
                 }
                 if ok {
-                    match move_into(b_path, &purgatory_for(b_path, b_root), &mut names) {
+                    match journal.purgatory(b_path, &purgatory_for(b_path, b_root), &mut names) {
                         Ok(_) => outcome.purged_both += 1,
                         Err(row) => outcome.failures.push(row),
                     }
@@ -171,13 +181,13 @@ pub fn apply_similar_decisions_with_progress(
                 let size_b = std::fs::metadata(b_path).map(|m| m.len()).unwrap_or(0);
                 if size_b > size_a {
                     // Swap: A (smaller) to purgatory, then B into its place.
-                    match move_into(a_path, &purgatory_for(a_path, a_root), &mut names) {
+                    match journal.purgatory(a_path, &purgatory_for(a_path, a_root), &mut names) {
                         Ok(_) => {
                             let dir = a_path
                                 .parent()
                                 .map(|p| p.to_path_buf())
                                 .unwrap_or_else(|| a_root.to_path_buf());
-                            match move_into(b_path, &dir, &mut names) {
+                            match journal.keep(b_path, &dir, &mut names) {
                                 Ok(_) => outcome.bigger_taken += 1,
                                 Err((path, e)) => outcome.failures.push((
                                     path,
@@ -189,7 +199,7 @@ pub fn apply_similar_decisions_with_progress(
                     }
                 } else {
                     // A already holds the bigger copy: B goes to purgatory.
-                    match move_into(b_path, &purgatory_for(b_path, b_root), &mut names) {
+                    match journal.purgatory(b_path, &purgatory_for(b_path, b_root), &mut names) {
                         Ok(_) => outcome.bigger_taken += 1,
                         Err(row) => outcome.failures.push(row),
                     }
@@ -216,10 +226,43 @@ fn purgatory_dir(path: &Path, root: &Path, purgatory_root: &Path) -> PathBuf {
 
 /// Verified move of `src` into `dir` (collision-safe), with a failure as an
 /// outcome row.
-fn move_into(src: &Path, dir: &Path, names: &mut NameRegistry) -> Result<(), (PathBuf, String)> {
-    transfer_into(src, dir, names, Operation::Move)
-        .map(drop)
-        .map_err(Failed::into_row)
+/// The component moves of swaps and similar decisions. Similar copies are
+/// not proven identical, so both kinds are plain journaled transfers.
+struct SimilarMoves<'a>(Journal<'a>);
+
+impl SimilarMoves<'_> {
+    /// A similar (not identical) copy into purgatory.
+    fn purgatory(
+        &self,
+        src: &Path,
+        dir: &Path,
+        names: &mut NameRegistry,
+    ) -> Result<(), (PathBuf, String)> {
+        self.move_into(src, dir, names, SIMILAR_CANDIDATE)
+    }
+
+    /// The copy the user keeps, into the library.
+    fn keep(
+        &self,
+        src: &Path,
+        dir: &Path,
+        names: &mut NameRegistry,
+    ) -> Result<(), (PathBuf, String)> {
+        self.move_into(src, dir, names, "similar decision: the copy to keep")
+    }
+
+    fn move_into(
+        &self,
+        src: &Path,
+        dir: &Path,
+        names: &mut NameRegistry,
+        reason: &str,
+    ) -> Result<(), (PathBuf, String)> {
+        self.0
+            .place_into(src, dir, names, MoveOp::Transfer, None, reason)
+            .map(drop)
+            .map_err(Failed::into_row)
+    }
 }
 
 #[cfg(test)]

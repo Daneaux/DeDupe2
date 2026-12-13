@@ -3,9 +3,12 @@
 
 use std::path::Path;
 
-use dedupe2::filemover::{
-    apply_similar_decisions_with_progress, transfer_files_with_progress, Operation, SimilarDecision,
-};
+use dedupe2::filemover::{apply_similar_decisions, transfer_files, Operation, SimilarDecision};
+
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
@@ -48,10 +51,11 @@ fn transfer_keeps_source_when_destination_is_unwritable() {
     std::fs::create_dir_all(&destination).unwrap();
     set_mode(&destination, 0o555);
 
-    let outcome = transfer_files_with_progress(
+    let outcome = transfer_files(
         std::slice::from_ref(&source),
         &destination,
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -78,10 +82,11 @@ fn transfer_reports_unreadable_source_and_keeps_it_in_place() {
     }
 
     let destination = root.path().join("out");
-    let outcome = transfer_files_with_progress(
+    let outcome = transfer_files(
         std::slice::from_ref(&source),
         &destination,
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -101,10 +106,11 @@ fn transfer_mixed_batch_reports_missing_files_and_moves_the_rest() {
     let missing = root.path().join("missing.jpg");
     let destination = root.path().join("out");
 
-    let outcome = transfer_files_with_progress(
+    let outcome = transfer_files(
         &[source.clone(), missing.clone()],
         &destination,
         Operation::Move,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -142,12 +148,13 @@ fn one_failed_decision_does_not_block_other_rows() {
             SimilarDecision::TakeBigger,
         ),
     ];
-    let outcome = apply_similar_decisions_with_progress(
+    let outcome = apply_similar_decisions(
         &decisions,
         &a_root,
         &b_root,
         &purgatory,
         "YYYY/MM-DD",
+        &hashing(),
         &|_, _| {},
     );
 
@@ -190,12 +197,13 @@ fn keep_both_collisions_are_renamed_not_overwritten() {
         (a_one, b_one, SimilarDecision::KeepBoth),
         (a_two, b_two, SimilarDecision::KeepBoth),
     ];
-    let outcome = apply_similar_decisions_with_progress(
+    let outcome = apply_similar_decisions(
         &decisions,
         &a_root,
         &b_root,
         &purgatory,
         "YYYY/MM-DD",
+        &hashing(),
         &|_, _| {},
     );
 
@@ -231,10 +239,11 @@ fn transfer_collision_renames_instead_of_overwriting() {
     std::fs::create_dir_all(&destination).unwrap();
     std::fs::write(destination.join("photo.jpg"), b"existing").unwrap();
 
-    let outcome = transfer_files_with_progress(
+    let outcome = transfer_files(
         std::slice::from_ref(&source),
         &destination,
         Operation::Copy,
+        &hashing(),
         &|_, _| {},
     );
 
@@ -264,7 +273,10 @@ fn exact_path_relocations_never_overwrite_existing_files() {
         std::fs::write(src.path().join("a.jpg"), b"incoming").unwrap();
         std::fs::write(dst.path().join("a.jpg"), b"precious").unwrap();
 
-        assert!(relocate_tree(src.path(), dst.path(), op).is_err(), "{op:?}");
+        assert!(
+            relocate_tree(src.path(), dst.path(), op, &hashing()).is_err(),
+            "{op:?}"
+        );
         assert_eq!(
             std::fs::read(dst.path().join("a.jpg")).unwrap(),
             b"precious"
@@ -289,7 +301,7 @@ fn exact_path_relocations_never_overwrite_existing_files() {
         incoming.clone(),
         CreationDate::DateCreated("2020:01:02 03:04:05".into()),
     )];
-    organize_by_date(&files, dst.path(), "", Operation::Move).unwrap();
+    organize_by_date(&files, dst.path(), "", Operation::Move, &hashing()).unwrap();
 
     assert_eq!(std::fs::read(&existing).unwrap(), b"precious");
     assert_eq!(

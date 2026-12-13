@@ -12,9 +12,7 @@ use axum::Router;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
-use crate::scanner::compare::{
-    compare_folders_cached, deep_scan_pairs_cached, Comparison, DupPair,
-};
+use crate::scanner::compare::{compare_folders, deep_scan_pairs, Comparison, DupPair};
 use crate::web::common::{
     parse_paths, require_dir, require_disjoint_trees, sse_stream, to_string, DupRowView, Msg,
     PathRowView, DEFAULT_FORMAT,
@@ -129,15 +127,15 @@ async fn compare_run(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         tracing::info!("compare scan: {} vs {}", a.display(), b.display());
-        let before = crate::scanner::cache::lock(&state.cache).stats();
-        match compare_folders_cached(&a, &b, &state.cache, &progress) {
+        let before = state.hashing.stats();
+        match compare_folders(&a, &b, &state.hashing, &progress) {
             Ok(cmp) => {
                 tracing::info!(
                     "compare scan finished: {} duplicates, {} originals",
                     cmp.duplicates.len(),
                     cmp.b_only.len()
                 );
-                let after = crate::scanner::cache::lock(&state.cache).stats();
+                let after = state.hashing.stats();
                 let html = render_compare(
                     &cmp,
                     &a_str,
@@ -213,9 +211,9 @@ async fn compare_deep(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, pairs.len());
-        let before = crate::scanner::cache::lock(&state.cache).stats();
-        let outcome = deep_scan_pairs_cached(&pairs, &state.cache, &progress);
-        let after = crate::scanner::cache::lock(&state.cache).stats();
+        let before = state.hashing.stats();
+        let outcome = deep_scan_pairs(&pairs, &state.hashing, &progress);
+        let after = state.hashing.stats();
         let cache_reused = after.reused.saturating_sub(before.reused);
         let cache_computed = after.computed.saturating_sub(before.computed);
 

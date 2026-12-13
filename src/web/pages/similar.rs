@@ -14,12 +14,9 @@ use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
 use crate::exif::CreationDate;
-use crate::filemover::{
-    apply_similar_decisions_with_progress, swap_better_copies_with_progress, SimilarDecision,
-};
+use crate::filemover::{apply_similar_decisions, swap_better_copies, SimilarDecision};
 use crate::scanner::similar::{
-    find_similar_between_with_progress, find_similar_with_progress, SimilarCompareOutcome,
-    SimilarOutcome,
+    find_similar, find_similar_between, SimilarCompareOutcome, SimilarOutcome,
 };
 use crate::web::common::{
     require_dir, require_disjoint_trees, sse_stream, to_string, Msg, DEFAULT_FORMAT,
@@ -179,29 +176,24 @@ async fn similar_run(
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        let before = crate::scanner::cache::lock(&state.cache).stats();
+        let before = state.hashing.stats();
 
         let html = match compare_root {
             Some(other) => {
                 let other_root = PathBuf::from(&other);
-                let outcome = match find_similar_between_with_progress(
-                    &root,
-                    &other_root,
-                    &state.cache,
-                    &progress,
-                ) {
-                    Ok(outcome) => outcome,
-                    Err(e) => {
-                        let _ = done_tx.send(Msg::Error(e.to_string()));
-                        return;
-                    }
-                };
-                let after = crate::scanner::cache::lock(&state.cache).stats();
+                let outcome =
+                    match find_similar_between(&root, &other_root, &state.hashing, &progress) {
+                        Ok(outcome) => outcome,
+                        Err(e) => {
+                            let _ = done_tx.send(Msg::Error(e.to_string()));
+                            return;
+                        }
+                    };
+                let after = state.hashing.stats();
                 // EXIF dates for the B copies power the per-row destination
-                // preview and the keep-both action (cache-backed).
+                // preview and the keep-both action (stored by the hashing service).
                 let b_paths: Vec<PathBuf> = outcome.matches.iter().map(|m| m.b.clone()).collect();
-                let dates =
-                    crate::scanner::cache::creation_dates_cached(&state.cache, &b_paths, &progress);
+                let dates = state.hashing.creation_dates(&b_paths, &progress);
                 render_similar_compare(
                     &outcome,
                     &root_str,
@@ -212,14 +204,14 @@ async fn similar_run(
                 )
             }
             None => {
-                let outcome = match find_similar_with_progress(&root, &state.cache, &progress) {
+                let outcome = match find_similar(&root, &state.hashing, &progress) {
                     Ok(outcome) => outcome,
                     Err(e) => {
                         let _ = done_tx.send(Msg::Error(e.to_string()));
                         return;
                     }
                 };
-                let after = crate::scanner::cache::lock(&state.cache).stats();
+                let after = state.hashing.stats();
                 render_similar(
                     &outcome,
                     &root_str,
@@ -393,6 +385,7 @@ fn render_similar(
 
 /// Execute the per-row decisions from the similar table.
 async fn similar_decide(
+    State(state): State<AppState>,
     Form(form): Form<DecideForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let mut decisions: Vec<(PathBuf, PathBuf, SimilarDecision)> = Vec::new();
@@ -442,12 +435,13 @@ async fn similar_decide(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, decisions.len());
-        let outcome = apply_similar_decisions_with_progress(
+        let outcome = apply_similar_decisions(
             &decisions,
             &a_root,
             &b_root,
             Path::new(&purgatory),
             &format,
+            &state.hashing,
             &progress,
         );
         let tpl = SimilarDecideTemplate {
@@ -475,6 +469,7 @@ async fn similar_decide(
 }
 
 async fn similar_swap(
+    State(state): State<AppState>,
     Form(form): Form<SwapForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let mut swaps: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -512,11 +507,12 @@ async fn similar_swap(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, swaps.len() * 2);
-        let outcome = swap_better_copies_with_progress(
+        let outcome = swap_better_copies(
             &swaps,
             &a_root,
             &b_root,
             Path::new(&purgatory),
+            &state.hashing,
             &progress,
         );
         let tpl = SimilarSwapTemplate {

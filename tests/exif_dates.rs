@@ -8,6 +8,11 @@ use dedupe2::exif::{
 };
 use serde_json::json;
 
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
+
 #[test]
 fn resolve_prefers_capture_time_then_create_date() {
     assert_eq!(
@@ -279,7 +284,7 @@ mod folder_name_dates {
             std::fs::copy(&fixture, &path).unwrap();
         }
 
-        let outcome = verify_tree_dates(dir.path()).unwrap();
+        let outcome = verify_tree_dates(dir.path(), &hashing(), &|_, _| {}).unwrap();
 
         assert_eq!(outcome.ok, 1, "{outcome:?}");
         assert_eq!(outcome.mismatches.len(), 1);

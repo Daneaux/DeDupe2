@@ -21,6 +21,7 @@ pub mod digest;
 pub mod extract;
 pub mod identity;
 pub mod legacy;
+pub mod moves;
 pub mod service;
 pub mod store;
 

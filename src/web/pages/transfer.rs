@@ -15,8 +15,8 @@ use tokio_stream::Stream;
 
 use crate::exif::CreationDate;
 use crate::filemover::{
-    destination_for, move_to_purgatory_with_progress, purge_proven_duplicates_with_progress,
-    transfer_dated_with_progress, transfer_files_with_progress, CopyOutcome, Operation,
+    destination_for, move_to_purgatory, purge_proven_duplicates, transfer_dated, transfer_files,
+    CopyOutcome, Operation,
 };
 use crate::web::common::{
     dated_from_form, parse_carried_dates, parse_paths, require_dir, sse_stream, to_string,
@@ -156,8 +156,7 @@ async fn compare_exif(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, originals.len());
-        let dates =
-            crate::scanner::cache::creation_dates_cached(&state.cache, &originals, &progress);
+        let dates = state.hashing.creation_dates(&originals, &progress);
         let dated: Vec<crate::scanner::compare::DatedOriginal> = originals
             .iter()
             .cloned()
@@ -188,6 +187,7 @@ async fn compare_exif(
 }
 
 async fn compare_copy(
+    State(state): State<AppState>,
     Form(form): Form<CopyForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let originals = parse_paths(&form.originals);
@@ -231,9 +231,9 @@ async fn compare_copy(
         // Dates come from the EXIF scan. Files the scan marked `unknown` are
         // skipped without extraction (they cannot be placed); only paths not
         // seen by the scan at all (stale page, file added since) are re-read.
-        let dated = dated_from_form(&originals, &carried, &carried_unknown);
+        let dated = dated_from_form(&originals, &carried, &carried_unknown, &state.hashing);
 
-        match transfer_dated_with_progress(&dated, &destination, &format, op, &progress) {
+        match transfer_dated(&dated, &destination, &format, op, &state.hashing, &progress) {
             Ok(outcome) => {
                 let html = render_compare_copied(&outcome, &dest_render, &format_render);
                 let _ = done_tx.send(Msg::Done(html));
@@ -302,6 +302,7 @@ fn render_compare_copied(outcome: &CopyOutcome, destination: &Path, format: &str
 }
 
 async fn compare_purgatory(
+    State(state): State<AppState>,
     Form(form): Form<PurgatoryForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let files = parse_paths(&form.files);
@@ -330,10 +331,11 @@ async fn compare_purgatory(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, files.len());
-        let outcome = move_to_purgatory_with_progress(
+        let outcome = move_to_purgatory(
             &files,
             Path::new(&b_root),
             Path::new(&purgatory),
+            &state.hashing,
             &progress,
         );
         let html = render_purgatory(&outcome, &purgatory, &b_root);
@@ -345,6 +347,7 @@ async fn compare_purgatory(
 
 /// Purge duplicates, each re-proven identical to its keeper at move time.
 async fn compare_purgatory_duplicates(
+    State(state): State<AppState>,
     Form(form): Form<DuplicatePurgatoryForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let pairs = parse_pairs(&form.pairs);
@@ -372,10 +375,11 @@ async fn compare_purgatory_duplicates(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, pairs.len());
-        let outcome = purge_proven_duplicates_with_progress(
+        let outcome = purge_proven_duplicates(
             &pairs,
             Path::new(&b_root),
             Path::new(&purgatory),
+            &state.hashing,
             &progress,
         );
         let _ = tx.send(Msg::Done(render_purgatory(&outcome, &purgatory, &b_root)));
@@ -420,6 +424,7 @@ fn render_purgatory(
 
 /// Copy or move a filtered table selection into one destination folder.
 async fn compare_transfer(
+    State(state): State<AppState>,
     Form(form): Form<TableTransferForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let files = parse_paths(&form.files);
@@ -450,7 +455,13 @@ async fn compare_transfer(
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, files.len());
-        let outcome = transfer_files_with_progress(&files, Path::new(&destination), op, &progress);
+        let outcome = transfer_files(
+            &files,
+            Path::new(&destination),
+            op,
+            &state.hashing,
+            &progress,
+        );
         let tpl = TransferResultTemplate {
             destination,
             operation: match op {

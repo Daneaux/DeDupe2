@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 
 use dedupe2::filemover::{consolidate_events, preview_merge};
 
+/// A throwaway hashing service (in-memory database).
+fn hashing() -> dedupe2::hashing::HashService {
+    dedupe2::hashing::HashService::in_memory().unwrap()
+}
+
 fn sample(rel: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/TestImages")
@@ -41,7 +46,14 @@ fn merge_keeps_shallow_lookalikes_and_still_groups_true_copies() {
     write(&b.join("2008/01-01 trip/two.jpg"), &lookalike(&img));
     write(&b.join("2008/01-01 trip/copy.jpg"), &img);
 
-    let plan = preview_merge(&[a, b], &root.path().join("out"), None).unwrap();
+    let plan = preview_merge(
+        &[a, b],
+        &root.path().join("out"),
+        None,
+        &hashing(),
+        &|_, _| {},
+    )
+    .unwrap();
 
     assert_eq!(
         plan.duplicate_groups.len(),
@@ -69,7 +81,7 @@ fn consolidate_never_purges_a_shallow_lookalike() {
     write(&year.join("01-01/a.jpg"), &img);
     write(&year.join("01-01 Hawaii/b.jpg"), &lookalike(&img));
 
-    let out = consolidate_events(&year, Some(&purgatory)).unwrap();
+    let out = consolidate_events(&year, Some(&purgatory), &hashing(), &|_, _| {}).unwrap();
 
     assert_eq!(out.purged_files, 0);
     assert_eq!(out.moved_files, 1);
@@ -98,7 +110,7 @@ fn consolidate_never_purges_unreadable_files() {
         return;
     }
 
-    let out = consolidate_events(&year, Some(&purgatory)).unwrap();
+    let out = consolidate_events(&year, Some(&purgatory), &hashing(), &|_, _| {}).unwrap();
 
     assert_eq!(
         out.purged_files, 0,
@@ -117,17 +129,42 @@ fn deep_scan_never_confirms_a_pair_it_cannot_read() {
     write(&a, b"corrupt jpeg one");
     write(&b, b"corrupt jpeg two");
 
-    let outcome = deep_scan_pairs(&[DupPair { a, b }]);
+    let outcome = deep_scan_pairs(&[DupPair { a, b }], &hashing(), &|_, _| {});
 
     assert_eq!(outcome.kept, 0, "undecidable is not a duplicate");
     assert!(outcome.confirmed_b.is_empty());
     assert!(outcome.confirmed.is_empty());
     assert_eq!(outcome.removed.len(), 1);
-    assert!(
-        outcome.removed[0].reason.contains("not proven"),
-        "{}",
-        outcome.removed[0].reason
+    assert_eq!(
+        outcome.removed[0].reason, "content differs",
+        "readable but undecodable files are compared by their bytes"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn deep_scan_never_confirms_an_unreadable_file() {
+    use dedupe2::scanner::compare::{deep_scan_pairs, DupPair};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let img = sample("jpg-exif-mod/image1.JPG");
+    let a = root.path().join("a.jpg");
+    let b = root.path().join("b.jpg");
+    write(&a, &img);
+    write(&b, &img);
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&b).is_ok() {
+        eprintln!("skipping: permissions are not enforced (running as root?)");
+        return;
+    }
+
+    let outcome = deep_scan_pairs(&[DupPair { a, b: b.clone() }], &hashing(), &|_, _| {});
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(outcome.kept, 0, "a byte copy it can't read is not proven");
+    assert!(outcome.confirmed.is_empty());
+    assert_eq!(outcome.removed[0].reason, "not proven: unreadable");
 }
 
 mod http {
@@ -149,13 +186,25 @@ mod http {
     }
 
     async fn post(uri: &str, body: String) -> (StatusCode, String) {
+        post_to(&dedupe2::web::AppState::default(), uri, body).await
+    }
+
+    /// POST against a given state: steps of one flow share the database.
+    async fn post_to(
+        state: &dedupe2::web::AppState,
+        uri: &str,
+        body: String,
+    ) -> (StatusCode, String) {
         let req = Request::builder()
             .method("POST")
             .uri(uri)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(body))
             .unwrap();
-        let res = dedupe2::web::app().oneshot(req).await.unwrap();
+        let res = dedupe2::web::app_with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
         let status = res.status();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&bytes).into_owned())
@@ -215,7 +264,8 @@ mod http {
             enc(&a.display().to_string()),
             enc(&b.display().to_string())
         );
-        let (_, html) = post("/compare/deep", body).await;
+        let state = dedupe2::web::AppState::default();
+        let (_, html) = post_to(&state, "/compare/deep", body).await;
         assert!(html.contains("1 confirmed duplicates"), "{html}");
         assert!(
             html.contains("action=\"/compare/purgatory-duplicates\""),
@@ -223,14 +273,14 @@ mod http {
         );
 
         // Even if a tampered or stale form names the lookalike, the server
-        // re-proves every pair and leaves it in place.
+        // checks every pair's stored proof and leaves it in place.
         let body = format!(
             "pairs={}&b_root={}&purgatory={}",
             enc(&pairs),
             enc(&b.display().to_string()),
             enc(&purgatory.display().to_string())
         );
-        let (status, html) = post("/compare/purgatory-duplicates", body).await;
+        let (status, html) = post_to(&state, "/compare/purgatory-duplicates", body).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("Moved to Purgatory"), "{html}");
 

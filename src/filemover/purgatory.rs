@@ -1,138 +1,127 @@
 use std::path::{Path, PathBuf};
 
+use super::journal::{Journal, Placed};
 use super::naming::NameRegistry;
 use super::outcome::BatchOutcome;
-use super::safe_fs::{prune_empty_children, transfer_into};
-use super::{Operation, Progress};
-use crate::scanner::compare::{content_match, ContentMatch};
+use super::safe_fs::prune_empty_children;
+use super::Progress;
+use crate::hashing::moves::{MoveError, MoveOp};
+use crate::hashing::HashService;
 
-/// Move the given files out of a tree into a side "purgatory" tree, keeping
-/// each file's path relative to `source_root` under `purgatory_root`. Every
-/// move is copy -> byte-verify -> remove; collisions auto-rename, never
-/// overwrite; failures leave the source in place. Afterwards every directory
-/// under `source_root` that became empty is removed — `source_root` itself is
-/// always kept.
+/// Why Similar-tab candidates go to purgatory: they look like another copy
+/// but are NOT proven identical, so they move as plain transfers (the user
+/// decided), never as purged duplicates.
+pub const SIMILAR_CANDIDATE: &str = "similar candidate (not identical)";
+
+/// Move the given Similar-tab candidates out of a tree into a side
+/// "purgatory" tree, keeping each file's path relative to `source_root`
+/// under `purgatory_root`. Each move is journaled as a transfer with reason
+/// [`SIMILAR_CANDIDATE`]: these files are not proven duplicates, and the
+/// database never treats them as such. Collisions auto-rename, never
+/// overwrite; failures leave the source in place. Afterwards every
+/// directory under `source_root` that became empty is removed —
+/// `source_root` itself is always kept.
 ///
-/// This moves exactly what it is given. To purge files *because they are
-/// duplicates*, use [`purge_proven_duplicates_with_progress`], which proves
-/// each one against its keeper first.
-pub fn move_to_purgatory_with_progress(
+/// To purge files *because they are duplicates*, use
+/// [`purge_proven_duplicates`], which requires each one's proof.
+pub fn move_to_purgatory(
     files: &[PathBuf],
     source_root: &Path,
     purgatory_root: &Path,
+    hashing: &HashService,
     progress: Progress,
 ) -> BatchOutcome {
+    let journal = Journal::new(hashing, "similar-to-purgatory");
     let mut outcome = BatchOutcome::planned(files.len());
     let mut names = NameRegistry::new();
 
     for (i, path) in files.iter().enumerate() {
         progress(i + 1, files.len());
-        move_one(path, source_root, purgatory_root, &mut names, &mut outcome);
+        let result = move_one(
+            &journal,
+            path,
+            source_root,
+            purgatory_root,
+            &mut names,
+            MoveOp::Transfer,
+            None,
+        );
+        record(&mut outcome, path, result);
     }
 
     prune_empty_children(source_root);
     outcome
 }
 
-/// Purge duplicates, re-proving each one at move time: a `(keeper,
-/// duplicate)` pair is moved only if, right now, the duplicate's full
-/// content is identical to a keeper that is a different file and still
-/// exists. Anything else — a keeper that was moved earlier in the batch, a
-/// file that changed since the scan, a file that cannot be fully read — is
-/// left in place and reported. Moves behave like
-/// [`move_to_purgatory_with_progress`].
-pub fn purge_proven_duplicates_with_progress(
+/// Purge proven duplicates: each `(keeper, duplicate)` pair is moved only
+/// if the database holds both files' full results, they prove the same
+/// picture, both files still have the stored size and mtime, the keeper
+/// still exists, and the two are not one file on disk (see
+/// [`HashService::move_file`]). No file content is read: the proof is the
+/// deep scan's. Anything else — a keeper that was moved earlier in the
+/// batch, a file that changed since the scan, a file never fully read — is
+/// left in place and reported. Moves are journaled as purges with their
+/// keeper, and behave like [`move_to_purgatory`] otherwise.
+pub fn purge_proven_duplicates(
     pairs: &[(PathBuf, PathBuf)],
     source_root: &Path,
     purgatory_root: &Path,
+    hashing: &HashService,
     progress: Progress,
 ) -> BatchOutcome {
+    let journal = Journal::new(hashing, "purge");
     let mut outcome = BatchOutcome::planned(pairs.len());
     let mut names = NameRegistry::new();
 
     for (i, (keeper, duplicate)) in pairs.iter().enumerate() {
         progress(i + 1, pairs.len());
-        match prove_duplicate(keeper, duplicate) {
-            Ok(()) => move_one(
-                duplicate,
-                source_root,
-                purgatory_root,
-                &mut names,
-                &mut outcome,
-            ),
-            Err(reason) => outcome.fail(duplicate, format!("kept in place: {reason}")),
-        }
+        let result = move_one(
+            &journal,
+            duplicate,
+            source_root,
+            purgatory_root,
+            &mut names,
+            MoveOp::Purge,
+            Some(keeper),
+        );
+        record(&mut outcome, duplicate, result);
     }
 
     prune_empty_children(source_root);
     outcome
 }
 
-/// `Ok` only when `duplicate` is a distinct file whose full content equals
-/// `keeper`'s.
-fn prove_duplicate(keeper: &Path, duplicate: &Path) -> Result<(), String> {
-    if !keeper.exists() {
-        return Err(format!("its keeper is gone: {}", keeper.display()));
-    }
-    if same_file(keeper, duplicate) {
-        return Err(format!(
-            "it is the same file on disk as its keeper {}",
-            keeper.display()
-        ));
-    }
-    match content_match(keeper, duplicate) {
-        ContentMatch::Same => Ok(()),
-        ContentMatch::Different(why) => {
-            Err(format!("not identical to {} ({why})", keeper.display()))
-        }
-        ContentMatch::Unknown => Err(format!(
-            "could not be fully read or decoded, so it is not proven identical to {}",
-            keeper.display()
-        )),
-    }
-}
-
-/// Whether two paths name the same file (same path, a hard link, a symlink,
-/// or a case variant on a case-insensitive filesystem). Errs on the side of
-/// "same" when that cannot be ruled out.
-fn same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-            _ => true,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(ca), Ok(cb)) => ca == cb,
-            _ => true,
-        }
+fn record(outcome: &mut BatchOutcome, path: &Path, result: Result<Placed, (PathBuf, MoveError)>) {
+    match result {
+        Ok(placed) => outcome.placed(&placed),
+        Err((_, MoveError::Refused(why))) => outcome.fail(path, format!("kept in place: {why}")),
+        Err((at, error)) => outcome.fail(&at, error.to_string()),
     }
 }
 
 fn move_one(
+    journal: &Journal,
     path: &Path,
     source_root: &Path,
     purgatory_root: &Path,
     names: &mut NameRegistry,
-    outcome: &mut BatchOutcome,
-) {
+    op: MoveOp,
+    keeper: Option<&Path>,
+) -> Result<Placed, (PathBuf, MoveError)> {
+    let refuse = |why: &str| Err((path.to_path_buf(), MoveError::Refused(why.to_string())));
     let Ok(rel) = path.strip_prefix(source_root) else {
-        outcome.fail(path, "file is not inside the candidate tree");
-        return;
+        return refuse("file is not inside the candidate tree");
     };
     let Some(dir) = purgatory_root.join(rel).parent().map(Path::to_path_buf) else {
-        outcome.fail(path, "target has no parent directory");
-        return;
+        return refuse("target has no parent directory");
     };
-
-    outcome.record(transfer_into(path, &dir, names, Operation::Move));
+    let reason = match keeper {
+        Some(keeper) => format!("proven duplicate of {}", keeper.display()),
+        None => SIMILAR_CANDIDATE.to_string(),
+    };
+    journal
+        .place_into(path, &dir, names, op, keeper, &reason)
+        .map_err(|failed| (failed.path, failed.error))
 }
 
 #[cfg(test)]
@@ -148,6 +137,7 @@ mod tests {
         keeper: PathBuf,
         b: PathBuf,
         purgatory: PathBuf,
+        hashing: HashService,
     }
 
     fn trees() -> Trees {
@@ -158,6 +148,7 @@ mod tests {
         let b = dir.path().join("b");
         std::fs::create_dir_all(b.join("2020")).unwrap();
         Trees {
+            hashing: HashService::in_memory().unwrap(),
             purgatory: dir.path().join("purgatory"),
             keeper,
             b,
@@ -165,8 +156,13 @@ mod tests {
         }
     }
 
+    /// Purge after a deep scan proved (or failed to prove) each pair.
     fn purge(t: &Trees, pairs: &[(PathBuf, PathBuf)]) -> BatchOutcome {
-        purge_proven_duplicates_with_progress(pairs, &t.b, &t.purgatory, &no_progress)
+        for (keeper, duplicate) in pairs {
+            let _ = t.hashing.full(keeper);
+            let _ = t.hashing.full(duplicate);
+        }
+        purge_proven_duplicates(pairs, &t.b, &t.purgatory, &t.hashing, &no_progress)
     }
 
     #[test]

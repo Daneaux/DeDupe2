@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use super::dates::destination_for;
+use super::journal::{op_for, Journal};
 use super::naming::{file_name, NameRegistry};
 use super::outcome::BatchOutcome;
-use super::safe_fs::{relocate_file, transfer_into};
 use super::{FileMoverError, Operation, Progress};
-use crate::exif::{creation_date, CreationDate};
+use crate::exif::CreationDate;
+use crate::hashing::moves::MoveOp;
+use crate::hashing::HashService;
 
 #[derive(Debug)]
 pub struct CopyOutcome {
@@ -18,48 +20,31 @@ pub struct CopyOutcome {
 /// `destination`, laid out per `format`. Tokens: `YYYY`, `MM`, `DD` come from
 /// the EXIF date; `<folder description>` (or `DESC`) comes from the source
 /// folder name. `Operation::Copy` leaves the source in place; `Move` removes it.
-pub fn copy_originals(
-    originals: &[PathBuf],
-    destination: &Path,
-    format: &str,
-) -> Result<CopyOutcome, FileMoverError> {
-    copy_originals_with_progress(originals, destination, format, &|_, _| {})
-}
-
-pub fn copy_originals_with_progress(
-    originals: &[PathBuf],
-    destination: &Path,
-    format: &str,
-    progress: Progress,
-) -> Result<CopyOutcome, FileMoverError> {
-    transfer_originals_with_progress(originals, destination, format, Operation::Copy, progress)
-}
-
-pub fn transfer_originals_with_progress(
+pub fn transfer_originals(
     originals: &[PathBuf],
     destination: &Path,
     format: &str,
     op: Operation,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<CopyOutcome, FileMoverError> {
-    // No carried dates: extract per file (the slow legacy path).
-    let dated: Vec<(PathBuf, CreationDate)> = originals
-        .iter()
-        .map(|p| (p.clone(), creation_date(p)))
-        .collect();
-    transfer_dated_with_progress(&dated, destination, format, op, progress)
+    let dates = hashing.creation_dates(originals, &|_, _| {});
+    let dated: Vec<(PathBuf, CreationDate)> = originals.iter().cloned().zip(dates).collect();
+    transfer_dated(&dated, destination, format, op, hashing, progress)
 }
 
 /// Transfer files to their exif-dated folders using **already-resolved**
 /// dates — no per-file exif re-extraction, so same-volume moves are pure
 /// renames. Dates that don't parse (e.g. `unknown`) count as skipped.
-pub fn transfer_dated_with_progress(
+pub fn transfer_dated(
     dated: &[(PathBuf, CreationDate)],
     destination: &Path,
     format: &str,
     op: Operation,
+    hashing: &HashService,
     progress: Progress,
 ) -> Result<CopyOutcome, FileMoverError> {
+    let journal = Journal::new(hashing, "transfer-dated");
     let mut outcome = CopyOutcome {
         copied: 0,
         skipped_no_exif: 0,
@@ -73,7 +58,13 @@ pub fn transfer_dated_with_progress(
             Some(target) => {
                 let dir = target.parent().unwrap_or(destination);
                 let target = dir.join(names.claim(dir, &file_name(path)));
-                relocate_file(path, &target, op)?;
+                journal.place(
+                    path,
+                    &target,
+                    op_for(op, MoveOp::Transfer),
+                    None,
+                    "original into its dated folder",
+                )?;
                 outcome.copied += 1;
                 outcome.targets.push(target);
             }
@@ -89,19 +80,28 @@ pub fn transfer_dated_with_progress(
 /// structure preserved). Copy is verified byte-for-byte before reporting
 /// success; Move is copy -> verify -> remove, so a failure never loses a
 /// file. Collisions auto-rename, never overwrite.
-pub fn transfer_files_with_progress(
+pub fn transfer_files(
     files: &[PathBuf],
     destination: &Path,
     op: Operation,
+    hashing: &HashService,
     progress: Progress,
 ) -> BatchOutcome {
+    let journal = Journal::new(hashing, "transfer-files");
     let mut outcome = BatchOutcome::planned(files.len());
     let mut names = NameRegistry::new();
     let total = files.len();
 
     for (i, path) in files.iter().enumerate() {
         progress(i + 1, total);
-        outcome.record(transfer_into(path, destination, &mut names, op));
+        outcome.record(journal.place_into(
+            path,
+            destination,
+            &mut names,
+            op_for(op, MoveOp::Transfer),
+            None,
+            "table transfer",
+        ));
     }
 
     outcome

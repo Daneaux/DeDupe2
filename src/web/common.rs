@@ -11,7 +11,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 
-use crate::exif::{creation_date, CreationDate};
+use crate::exif::CreationDate;
+use crate::hashing::HashService;
 
 /// Resolve a path for comparison: canonicalize the deepest existing
 /// ancestor (resolving symlinks, e.g. a symlinked `4tbext`) and keep the
@@ -93,7 +94,22 @@ pub(super) fn dated_from_form(
     files: &[PathBuf],
     carried: &HashMap<String, CreationDate>,
     carried_unknown: &HashSet<String>,
+    hashing: &HashService,
 ) -> Vec<(PathBuf, CreationDate)> {
+    // Only files the scan never saw are dated now, in one batch.
+    let unseen: Vec<PathBuf> = files
+        .iter()
+        .filter(|path| {
+            let key = to_string(path);
+            !carried.contains_key(&key) && !carried_unknown.contains(&key)
+        })
+        .cloned()
+        .collect();
+    let mut fresh: HashMap<PathBuf, CreationDate> = unseen
+        .iter()
+        .cloned()
+        .zip(hashing.creation_dates(&unseen, &|_, _| {}))
+        .collect();
     files
         .iter()
         .map(|path| {
@@ -103,7 +119,7 @@ pub(super) fn dated_from_form(
             } else if carried_unknown.contains(&key) {
                 CreationDate::Unknown
             } else {
-                creation_date(path)
+                fresh.remove(path).unwrap_or(CreationDate::Unknown)
             };
             (path.clone(), date)
         })

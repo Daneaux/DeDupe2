@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::safe_fs::{Failed, Placed};
+use super::journal::{Failed, Placed};
 
 /// What a batch of verified moves or copies did. Shared by purgatory,
 /// re-home and table transfers, which all place files one at a time and
@@ -19,12 +19,12 @@ pub struct BatchOutcome {
     pub failures: Vec<(PathBuf, String)>,
 }
 
-/// Outcome of [`super::move_to_purgatory_with_progress`] and
-/// [`super::purge_proven_duplicates_with_progress`].
+/// Outcome of [`super::move_to_purgatory`] and
+/// [`super::purge_proven_duplicates`].
 pub type PurgatoryOutcome = BatchOutcome;
 /// Outcome of [`super::rehome_verified`].
 pub type RehomeOutcome = BatchOutcome;
-/// Outcome of [`super::transfer_files_with_progress`].
+/// Outcome of [`super::transfer_files`].
 pub type TransferOutcome = BatchOutcome;
 
 impl BatchOutcome {
@@ -38,12 +38,15 @@ impl BatchOutcome {
     /// Count one file's transfer result.
     pub(super) fn record(&mut self, result: Result<Placed, Failed>) {
         match result {
-            Ok(placed) => {
-                self.moved += 1;
-                self.renamed_on_collision += usize::from(placed.renamed);
-            }
+            Ok(placed) => self.placed(&placed),
             Err(failed) => self.failures.push(failed.into_row()),
         }
+    }
+
+    /// Count a file that landed.
+    pub(super) fn placed(&mut self, placed: &Placed) {
+        self.moved += 1;
+        self.renamed_on_collision += usize::from(placed.renamed);
     }
 
     /// Count a file that was refused before any transfer was attempted.
