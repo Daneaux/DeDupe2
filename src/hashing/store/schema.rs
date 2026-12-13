@@ -20,6 +20,8 @@ CREATE TABLE contents (
     image_blake3 BLOB NULL CHECK (image_blake3 IS NULL OR length(image_blake3) = 32)
 );
 CREATE INDEX contents_sea ON contents (size, bytes_sea);
+CREATE INDEX contents_image_sea ON contents (image_sea);
+CREATE INDEX contents_image_blake3 ON contents (image_blake3);
 
 CREATE TABLE locations (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

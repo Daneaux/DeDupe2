@@ -844,7 +844,7 @@ fn begin_move_refuses_purge_without_valid_keeper() {
     // Keeper with different content.
     let other = hashed(&s, "lib/other.jpg", b"different");
     let m = refused_msg(s.begin_move(&intent(MoveOp::Purge, &dup, to, Some(other.id))));
-    assert!(m.contains("different content"), "{m}");
+    assert!(m.contains("not proven duplicates"), "{m}");
     // Keeper without content.
     let unhashed = s.observe(&fref("lib/unhashed.jpg"), &stat(4, 1)).unwrap();
     let m = refused_msg(s.begin_move(&intent(MoveOp::Purge, &dup, to, Some(unhashed.id))));
@@ -1282,9 +1282,9 @@ fn delete_check_refuses_keeper_with_changed_content() {
     hashed(&s, "elsewhere/a.jpg", b"same");
     // The keeper was edited: stat change, then rehashed to new content.
     s.observe(&fref("lib/a.jpg"), &stat(7, 500)).unwrap();
-    assert!(delete_refusal(&s, dup).contains("same content"));
+    assert!(delete_refusal(&s, dup).contains("same picture"));
     s.set_full(keeper, &full(b"changed")).unwrap();
-    assert!(delete_refusal(&s, dup).contains("same content"));
+    assert!(delete_refusal(&s, dup).contains("same picture"));
 }
 
 #[test]
@@ -1660,4 +1660,218 @@ fn import_is_fast_for_large_caches() {
     // Loose bound (a debug build); release imports 430k entries in seconds.
     assert!(took.as_secs() < 30, "import of {n} took {took:?}");
     assert_eq!(s.coverage(&vol(), "photos/7").unwrap().files, n / 100);
+}
+
+// ---- same picture --------------------------------------------------------------------
+
+/// A full record whose bytes differ (`tag`) but whose image data is that of
+/// `picture`: a metadata-only variant.
+fn variant(picture: &[u8], tag: &[u8]) -> FullRecord {
+    let bytes = [picture, b"+meta:", tag].concat();
+    let mut rec = full(&bytes);
+    let base = full(picture);
+    rec.image_data = base.image_data;
+    rec.image_sea = base.image_sea;
+    rec.size = bytes.len() as u64;
+    rec
+}
+
+fn located(s: &Store, path: &str, rec: &FullRecord) -> LocationRow {
+    let loc = s.observe(&fref(path), &stat(rec.size, 100)).unwrap();
+    s.set_full(loc.id, rec).unwrap();
+    s.location_by_id(loc.id).unwrap().unwrap()
+}
+
+/// Insert a raw content row (for digest combinations the readers can't
+/// produce through `set_full`).
+fn raw_content(
+    s: &Store,
+    bytes: Option<&[u8]>,
+    sea: u64,
+    image: Option<&[u8]>,
+    image_sea: Option<u64>,
+) -> ContentId {
+    let conn = s.lock();
+    conn.execute(
+        "INSERT INTO contents (size, bytes_blake3, bytes_sea, image_blake3, image_sea) \
+         VALUES (1, ?1, ?2, ?3, ?4)",
+        params![
+            bytes.map(|b| Digest::of(b).0.to_vec()),
+            sea as i64,
+            image.map(|b| Digest::of(b).0.to_vec()),
+            image_sea.map(|v| v as i64)
+        ],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+#[test]
+fn same_picture_rules() {
+    let s = store();
+    let a = raw_content(&s, Some(b"a"), 1, Some(b"pic"), Some(10));
+    let a_meta = raw_content(&s, Some(b"a2"), 2, Some(b"pic"), Some(10));
+    let other = raw_content(&s, Some(b"b"), 3, Some(b"pic2"), Some(11));
+    // image BLAKE3 differs, seahash collides: BLAKE3 decides.
+    let collide = raw_content(&s, Some(b"c"), 4, Some(b"pic3"), Some(10));
+    let legacy_a = raw_content(&s, None, 5, None, Some(10));
+    let legacy_b = raw_content(&s, None, 6, None, Some(12));
+    let no_image = raw_content(&s, Some(b"d"), 7, None, None);
+    let legacy_no_image = raw_content(&s, None, 8, None, None);
+
+    assert!(s.same_picture(a, a).unwrap());
+    assert!(s.same_picture(a, a_meta).unwrap());
+    assert!(s.same_picture(a_meta, a).unwrap());
+    assert!(!s.same_picture(a, other).unwrap());
+    assert!(!s.same_picture(a, collide).unwrap());
+    // One side has only the seahash: the seahash decides.
+    assert!(s.same_picture(a, legacy_a).unwrap());
+    assert!(s.same_picture(collide, legacy_a).unwrap());
+    assert!(!s.same_picture(a, legacy_b).unwrap());
+    // No image digest on one side and different bytes: not proven.
+    assert!(!s.same_picture(a, no_image).unwrap());
+    assert!(!s.same_picture(no_image, legacy_no_image).unwrap());
+    assert!(s.same_picture(no_image, no_image).unwrap());
+    assert!(matches!(
+        s.same_picture(a, 999),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn metadata_variant_can_be_purged_and_deleted() {
+    let s = store();
+    let keeper = located(&s, "lib/a.jpg", &full(b"pic"));
+    let dup = located(&s, "in/a.jpg", &variant(b"pic", b"edited tags"));
+    assert_ne!(keeper.content, dup.content);
+    let ev = s
+        .begin_move(&intent(
+            MoveOp::Purge,
+            &dup,
+            "purgatory/a.jpg",
+            Some(keeper.id),
+        ))
+        .unwrap();
+    s.complete_move(ev, &dup.stat).unwrap();
+    match s.delete_check(dup.id).unwrap() {
+        DeleteCheck::Allowed { keeper: k } => assert_eq!(k.id, keeper.id),
+        other => panic!("{other:?}"),
+    }
+    let del = s.begin_delete(dup.id, "metadata variant").unwrap();
+    s.complete_delete(del).unwrap();
+}
+
+#[test]
+fn image_blake3_mismatch_refuses_purge_despite_equal_seahash() {
+    let s = store();
+    let keeper = located(&s, "lib/a.jpg", &full(b"pic"));
+    let mut rec = variant(b"pic", b"x");
+    rec.image_data = Some(Digest::of(b"other pixels"));
+    let dup = located(&s, "in/a.jpg", &rec);
+    let m = refused_msg(s.begin_move(&intent(
+        MoveOp::Purge,
+        &dup,
+        "purgatory/a.jpg",
+        Some(keeper.id),
+    )));
+    assert!(m.contains("not proven duplicates"), "{m}");
+}
+
+#[test]
+fn legacy_seahash_only_rows_can_be_purged() {
+    let s = store();
+    // Two legacy files with different bytes but the same image seahash.
+    let mut a = legacy("old/a.jpg", b"pic");
+    a.bytes_sea = Some(111);
+    let mut b = legacy("old/b.jpg", b"pic");
+    b.bytes_sea = Some(222);
+    s.import_legacy([a, b]).unwrap();
+    let a = s.location(&fref("old/a.jpg")).unwrap().unwrap();
+    let b = s.location(&fref("old/b.jpg")).unwrap().unwrap();
+    assert_ne!(a.content, b.content);
+    let ev = s
+        .begin_move(&intent(MoveOp::Purge, &b, "purgatory/b.jpg", Some(a.id)))
+        .unwrap();
+    s.complete_move(ev, &b.stat).unwrap();
+    assert!(matches!(
+        s.delete_check(b.id).unwrap(),
+        DeleteCheck::Allowed { .. }
+    ));
+    // Different image seahash: refused.
+    let mut c = legacy("old/c.jpg", b"other");
+    c.bytes_sea = Some(333);
+    s.import_legacy([c]).unwrap();
+    let c = s.location(&fref("old/c.jpg")).unwrap().unwrap();
+    refused_msg(s.begin_move(&intent(MoveOp::Purge, &c, "purgatory/c.jpg", Some(a.id))));
+}
+
+#[test]
+fn no_image_digest_and_different_bytes_is_refused() {
+    let s = store();
+    let keeper = located(&s, "lib/a.jpg", &full(b"pic"));
+    let mut rec = variant(b"pic", b"x");
+    rec.image_data = None;
+    rec.image_sea = None;
+    let dup = located(&s, "in/a.jpg", &rec);
+    refused_msg(s.begin_move(&intent(
+        MoveOp::Purge,
+        &dup,
+        "purgatory/a.jpg",
+        Some(keeper.id),
+    )));
+    // And the other way round.
+    let mut k2 = full(b"plain");
+    k2.image_data = None;
+    k2.image_sea = None;
+    let keeper2 = located(&s, "lib/plain", &k2);
+    let dup2 = located(&s, "in/plain", &variant(b"plain", b"y"));
+    refused_msg(s.begin_move(&intent(
+        MoveOp::Purge,
+        &dup2,
+        "purgatory/plain",
+        Some(keeper2.id),
+    )));
+}
+
+#[test]
+fn last_copy_rule_counts_same_picture_copies() {
+    let s = store();
+    let keeper = located(&s, "lib/a.jpg", &full(b"pic"));
+    let dup = located(&s, "in/a.jpg", &full(b"pic"));
+    let ev = s
+        .begin_move(&intent(
+            MoveOp::Purge,
+            &dup,
+            "purgatory/a.jpg",
+            Some(keeper.id),
+        ))
+        .unwrap();
+    s.complete_move(ev, &dup.stat).unwrap();
+    // The keeper disappears; the only other copy is a metadata variant.
+    s.mark_gone(keeper.id).unwrap();
+    let meta = located(&s, "elsewhere/a.jpg", &variant(b"pic", b"tags"));
+    let m = delete_refusal(&s, dup.id);
+    assert!(
+        m.contains("not present"),
+        "the keeper rule still applies: {m}"
+    );
+    // With a present keeper that is itself only a metadata variant, the
+    // copy rule is satisfied by the variant.
+    let s2 = store();
+    let k = located(&s2, "lib/a.jpg", &variant(b"pic", b"k"));
+    let d = located(&s2, "in/a.jpg", &full(b"pic"));
+    let ev = s2
+        .begin_move(&intent(MoveOp::Purge, &d, "purgatory/a.jpg", Some(k.id)))
+        .unwrap();
+    s2.complete_move(ev, &d.stat).unwrap();
+    assert!(matches!(
+        s2.delete_check(d.id).unwrap(),
+        DeleteCheck::Allowed { .. }
+    ));
+    // No present copy of the picture at all: refused as the last copy.
+    s.mark_gone(meta.id).unwrap();
+    assert!(delete_refusal(&s, dup.id).contains("last present copy"));
+    // A different picture doesn't count.
+    located(&s, "unrelated.jpg", &full(b"different"));
+    assert!(delete_refusal(&s, dup.id).contains("last present copy"));
 }

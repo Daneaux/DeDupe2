@@ -515,14 +515,9 @@ fn check_delete(conn: &Connection, location: LocationId) -> Result<DeleteCheck> 
             "{path} has no full digest, so it is not proven identical to anything"
         )));
     };
-    let others: i64 = conn.query_row(
-        "SELECT count(*) FROM locations WHERE content_id = ?1 AND state = 'present' AND id <> ?2",
-        params![content, row.id],
-        |r| r.get(0),
-    )?;
-    if others == 0 {
+    if !has_other_present_copy(conn, content, row.id)? {
         return Ok(DeleteCheck::Refused(format!(
-            "{path} holds the last present copy of its content"
+            "{path} holds the last present copy of its picture"
         )));
     }
     let Some(keeper_id) = row.keeper else {
@@ -540,13 +535,88 @@ fn check_delete(conn: &Connection, location: LocationId) -> Result<DeleteCheck> 
             keeper.state
         )));
     }
-    if keeper.content != Some(content) {
+    let same = match keeper.content {
+        Some(kc) => same_picture(conn, content, kc)?,
+        None => false,
+    };
+    if !same {
         return Ok(DeleteCheck::Refused(format!(
-            "the keeper of {path}, {}, no longer holds the same content",
+            "the keeper of {path}, {}, is no longer proven to hold the same picture",
             show(&keeper.file)
         )));
     }
     Ok(DeleteCheck::Allowed { keeper })
+}
+
+fn require_content(conn: &Connection, id: ContentId) -> Result<ContentRow> {
+    let sql = format!("SELECT {CONTENT_COLS} FROM contents WHERE id = ?1");
+    conn.query_row(&sql, [id], content_from_row)
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("content {id}")))
+}
+
+/// See [`Store::same_picture`].
+fn same_picture(conn: &Connection, a: ContentId, b: ContentId) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let (ra, rb) = (require_content(conn, a)?, require_content(conn, b)?);
+    Ok(contents_same_picture(&ra, &rb))
+}
+
+/// The proof rule on two content rows (BLAKE3 decides when both sides
+/// have it, the legacy seahash otherwise).
+fn contents_same_picture(a: &ContentRow, b: &ContentRow) -> bool {
+    if a.id == b.id {
+        return true;
+    }
+    if let (Some(x), Some(y)) = (a.bytes, b.bytes) {
+        if x == y {
+            return true;
+        }
+    }
+    match (a.image_data, b.image_data) {
+        (Some(x), Some(y)) => x == y,
+        _ => matches!((a.image_sea, b.image_sea), (Some(x), Some(y)) if x == y),
+    }
+}
+
+/// Whether a `Present` location other than `except` holds the same
+/// picture as `content` (its own content row or a same-picture one).
+fn has_other_present_copy(
+    conn: &Connection,
+    content: ContentId,
+    except: LocationId,
+) -> Result<bool> {
+    let row = require_content(conn, content)?;
+    // Candidate rows: this one, and those sharing an image digest.
+    let sql = format!(
+        "SELECT {CONTENT_COLS} FROM contents WHERE id = ?1 \
+         OR (?2 IS NOT NULL AND image_blake3 = ?2) OR (?3 IS NOT NULL AND image_sea = ?3)"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let candidates = stmt
+        .query_map(
+            params![
+                content,
+                row.image_data.as_ref().map(blob),
+                row.image_sea.map(|v| v as i64)
+            ],
+            content_from_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut present = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM locations \
+         WHERE content_id = ?1 AND state = 'present' AND id <> ?2)",
+    )?;
+    for candidate in candidates {
+        if contents_same_picture(&row, &candidate)
+            && present.query_row(params![candidate.id, except], |r| r.get::<_, bool>(0))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The `Purge`-specific checks of [`Store::begin_move`].
@@ -571,16 +641,22 @@ fn check_purge(conn: &Connection, loc: &LocationRow, keeper: Option<LocationId>)
         ));
     }
     match (loc.content, keeper.content) {
-        (Some(a), Some(b)) if a == b => Ok(()),
         (None, _) => refused(format!(
             "{here} has no full digest, so it isn't proven a duplicate"
         )),
         (_, None) => refused(format!(
             "the keeper {there} has no full digest, so {here} isn't proven a duplicate"
         )),
-        _ => refused(format!(
-            "{here} and its keeper {there} hold different content"
-        )),
+        (Some(a), Some(b)) => {
+            if same_picture(conn, a, b)? {
+                Ok(())
+            } else {
+                refused(format!(
+                    "{here} and its keeper {there} are not proven duplicates: neither their \
+                     bytes nor their image data match"
+                ))
+            }
+        }
     }
 }
 
@@ -947,6 +1023,18 @@ impl Store {
         self.write(|tx| update_location(tx, location, "decoded = ?2", &json))
     }
 
+    /// Whether two content rows are proven to hold the same picture:
+    /// - the same row, or equal whole-file BLAKE3; or
+    /// - equal image data: by BLAKE3 when both rows have it (a BLAKE3
+    ///   mismatch means different, whatever the seahash says), else by the
+    ///   legacy image seahash when both have it.
+    ///
+    /// This is the proof used for purge and delete. `NotFound` for an
+    /// unknown id.
+    pub fn same_picture(&self, a: ContentId, b: ContentId) -> Result<bool> {
+        same_picture(&self.lock(), a, b)
+    }
+
     /// Locations holding this content in the given states, by id.
     pub fn locations_of(
         &self,
@@ -1056,8 +1144,8 @@ impl Store {
     /// - `Restore` of a location not in purgatory; any other op on a
     ///   location that isn't `Present`;
     /// - `Purge` without a keeper, with a keeper that is the location
-    ///   itself, isn't `Present`, or whose content differs (both must have
-    ///   content);
+    ///   itself, isn't `Present`, or that isn't [`Store::same_picture`] as
+    ///   the location (both must have content);
     /// - a destination already held by another live location, or the
     ///   destination of another pending move.
     pub fn begin_move(&self, intent: &MoveIntent) -> Result<EventId> {
@@ -1264,9 +1352,10 @@ impl Store {
 
     /// Whether a purgatory location may be deleted, from the database's
     /// point of view. Refused when: it isn't in purgatory; it has no
-    /// content; no other `Present` location holds the content (never
-    /// delete the last copy); or its keeper is missing, isn't `Present`, or
-    /// holds different content. `NotFound` for an unknown location.
+    /// content; no other `Present` location holds the same picture (see
+    /// [`Store::same_picture`]; never delete the last copy); or its keeper
+    /// is missing, isn't `Present`, or isn't proven the same picture.
+    /// `NotFound` for an unknown location.
     pub fn delete_check(&self, location: LocationId) -> Result<DeleteCheck> {
         check_delete(&self.lock(), location)
     }
