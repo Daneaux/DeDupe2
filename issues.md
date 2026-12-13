@@ -152,10 +152,13 @@ questions; none hashes a file itself. Per file:
 | Full | every byte, exactly once, streamed | whole-file hash, full image-data hash (metadata stripped), embedded capture date |
 | Decoded (on demand) | full decode | pixel key, pHash, dHash, chroma (Similar tab and pixel-equality only) |
 
-- Hash function: BLAKE3-256 for full hashes, so a proof is cryptographic
-  strength. The shallow hash can stay cheap; it only nominates candidates.
-- Changing the algorithm makes existing hash layers unusable: a one-time
-  re-hash. Dates and perceptual data carry over.
+- Hashes stay compatible with the existing cache (about 430,000 files, 64-bit
+  seahash): the 64 KB hash keeps its exact definition and algorithm. The
+  full stage stores the whole-file and image-data hashes both as seahash and
+  as BLAKE3-256.
+- A proof uses BLAKE3 when both files have it, otherwise seahash, which is
+  what the app relies on today. BLAKE3 values fill in as files are fully
+  read again.
 
 **Store**
 - Move from the in-memory bincode snapshot (rewritten whole every 60 s) to
@@ -189,14 +192,16 @@ questions; none hashes a file itself. Per file:
 Facts about bytes are kept separate from where files are, and every action
 is logged.
 
-- **`contents`:** one row per distinct file content, keyed by the whole-file
-  BLAKE3 digest. Holds size, image-data digest, embedded capture date, and
-  decoded data (pixel key, pHash, dHash, chroma). A move never touches it,
+- **`contents`:** one row per distinct file content, keyed by size and the
+  whole-file seahash, with the whole-file BLAKE3 digest filled in when known.
+  Holds the image-data hashes (seahash and BLAKE3). A move never touches it,
   and copies share it.
 - **`locations`:** one row per file instance. Holds:
   - a stable `id`;
   - `(volume_id, rel_path)` and the last `stat` (size, mtime, file id);
   - its 64 KB result, or why it is unreadable;
+  - its embedded capture date and decoded data (pHash, dHash, chroma), so
+    neither needs a full read first;
   - `content_id` once the full stage has run;
   - `state`: present, purgatory, gone or deleted;
   - for purgatory rows, `keeper_location_id`.
@@ -236,9 +241,20 @@ Rules:
     digest, then finished or rolled back.
 
 Simplifications decided while planning:
-- **No import of the old cache.** Its 64-bit hashes are useless under
-  BLAKE3, and its dates and perceptual data are keyed by path, not content.
-  The old snapshot is left on disk, ignored; the first run re-hashes.
+- **The old cache is imported, not discarded** (changed 2026-12-12 at the
+  user's request). For every entry whose volume can be named, the import
+  brings over:
+  - the stat stamp;
+  - the 64 KB hash (decoded files only; the old fallback for undecodable
+    files hashed the whole file and isn't comparable);
+  - the whole-file and image-data seahash;
+  - dates and perceptual data.
+
+  Entries are validated by size and mtime like any other, so changed files
+  are re-read. Old `mount:` keys of shares not mounted at import time are
+  imported when the share next appears; the old snapshot file is kept until
+  every volume key is imported. The old pixel keys are dropped (no longer
+  used).
 - **The proof drops the decoded-pixel layer.** Proven = equal whole-file
   digest, or equal full image-data digest. Pixel-equal files with
   different encodings stay unproven, the safe direction. Decoding remains
