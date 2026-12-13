@@ -90,3 +90,190 @@ Only the file's immediate parent folder is checked:
   `trip beach`. An ambiguous name is kept whole (`07-08-2013 party`).
 - **Embedded dates first:** unchanged. The folder name is only a fallback
   when the file has no date of its own, or reading it times out.
+
+## 2. WP1 — One hashing service: every file hashed at most once, ever
+
+**Status:** open. Prerequisite for issue 3.
+
+### Goal
+
+One module owns all file identity and hashing. Every other module asks it
+questions; none hashes a file itself. Per file:
+
+1. **Who is it?** A globally unique, stable key: `(volume id, path relative
+   to the volume root)`, plus its current `size` and `mtime`.
+2. **Do we have the 64 KB hash?** No: read the headers plus the first 64 KB
+   of image data, store the result. Yes and the file is unchanged: reuse it.
+3. **Do we need the full record?** No: stop. Yes: one streaming read of the
+   whole file computes everything that needs every byte, and stores it.
+4. **Never again.** A stored result is reused until the file's size or
+   mtime changes. Reruns, other tabs and the move-time proof all read it
+   from the database.
+
+### Defects found (2026-12-12) that this fixes
+
+- **The 64 KB scan reads whole files.** `jpg`, `png`, `heic` and `raw`
+  `image_data` all `std::fs::read` the entire file and then keep the first
+  64 KB. Only movies read just the start. On a 2 TB share the "quick" pass
+  reads all 2 TB.
+- **Several paths bypass the cache entirely**, so the same file is hashed
+  again:
+  - `filemover::duplicates` (merge and consolidate grouping)
+  - `filemover::organize`
+  - `filemover::dedupe` (`find_duplicates`, `merge_dirs`)
+  - the purge re-proof (`purgatory::prove_duplicate` -> `content_match`)
+  - every `cache: None` branch in `scanner::scan` and `scanner::compare`
+- **The full check can read a file twice:** whole-bytes hash first, then,
+  if the bytes differ, a second read for the image-data hash.
+- **Moving a duplicate re-reads it three times** (hash source, copy, hash
+  copy), even when purgatory is on the same volume and a rename would do.
+- **Network shares have no stable identity.** An SMB mount has no volume
+  UUID, so the key falls back to `mount:/Volumes/<name>`, which changes when
+  macOS mounts the share as `<name>-1`.
+
+### Design
+
+**Identity**
+- Local volumes keep using the volume UUID (boot volume: the Data volume
+  UUID, as today).
+- Network shares get a marker file `.dedupe2/volume-id` at the share root
+  holding a random UUID, created once with the user's consent. Fallback
+  without it: `smb://<server>/<share>`, normalized. The Synology hasher
+  (issue 3) reads the same marker, so both sides use the same key.
+- Relative paths are stored Unicode NFC-normalized with `/` separators.
+  macOS and Linux can spell the same accented name differently.
+
+**Stages** (all in a new `hashing` module)
+
+| Stage | Reads | Produces |
+|---|---|---|
+| Stat | metadata only | size, mtime, file id |
+| Shallow | headers + first 64 KB of image data (bounded, seek-based) | 64 KB image-data hash, decoded flag |
+| Full | every byte, exactly once, streamed | whole-file hash, full image-data hash (metadata stripped), embedded capture date |
+| Decoded (on demand) | full decode | pixel key, pHash, dHash, chroma (Similar tab and pixel-equality only) |
+
+- Hash function: BLAKE3-256 for full hashes, so a proof is cryptographic
+  strength. The shallow hash can stay cheap; it only nominates candidates.
+- Changing the algorithm makes existing hash layers unusable: a one-time
+  re-hash. Dates and perceptual data carry over.
+
+**Store**
+- Move from the in-memory bincode snapshot (rewritten whole every 60 s) to
+  SQLite: one row per `(volume_id, rel_path)`, written as results arrive.
+  Nothing is lost on a crash, saves don't grow with library size, and the
+  Synology hasher can write the same schema.
+- Import the existing cache once (dates and perceptual layers).
+
+**API**
+- `hashing::shallow(&FileRef)`, `hashing::full(&FileRef)` and
+  `hashing::decoded(&FileRef)` return stored results or compute and store
+  them.
+- Batch forms run in parallel with progress.
+- The raw hash functions in `image_reader` become private to `hashing`, so
+  the compiler rejects any new code that hashes behind the service's back.
+
+**Proof and moves**
+- Duplicate proof compares stored full hashes; nothing re-reads.
+- At move time a pair is re-checked by a fresh `stat`: the keeper still
+  exists, and both files' size and mtime still match the stored record.
+  This replaces today's re-read. It's a deliberate choice: "never hash
+  again", accepting that a rewrite which preserves both size and mtime would
+  go unnoticed.
+- Same-volume moves are a no-replace rename (`renamex_np` with `RENAME_EXCL`
+  on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux): no bytes copied,
+  nothing to verify. Cross-volume moves keep copy -> verify -> remove, and
+  the verify hashes only the new copy against the stored hash.
+
+### Done when
+
+- A counting reader in tests proves:
+  - the shallow stage reads at most headers + 64 KB per format;
+  - the full stage reads each byte once;
+  - a second run over unchanged files reads zero bytes.
+- No module outside `hashing` can call a file-hash function (enforced by
+  visibility).
+- Every flow (compare, sets, deep scan, merge, consolidate, organize,
+  similar, verify, purge) goes through the service, with tests.
+- A share remounted under a different `/Volumes` name keeps its cache.
+- Purging a proven duplicate reads no file content, and moves it by rename
+  on the same volume.
+- The never-purge-unproven rule still holds: purge only on matching full
+  hashes plus an unchanged size and mtime.
+- The existing cache is migrated; the old format remains loadable.
+
+## 3. WP2 — Hash the Synology share on the Synology
+
+**Status:** open. Depends on issue 2 (the hashing service, the SQLite store
+and the shared volume identity).
+
+### Goal
+
+Proving duplicates needs every byte of each candidate read once. On a 2 TB
+share over 1 GbE that's 4–5 hours of network transfer. Run the full-hash
+stage on the NAS instead: it reads at local disk speed, unattended, and only
+the results reach the Mac.
+
+### Design
+
+- **`dedupe2-hasher`:** a second binary in this crate, built on the same
+  `hashing` module (no web UI, no network listener). It walks a share,
+  computes the shallow and full stages, and writes them to the share's own
+  store at `<share>/.dedupe2/hashes.sqlite`, keyed by the share's
+  `.dedupe2/volume-id`. It only reads files and writes inside `.dedupe2/`.
+- **The Mac uses those results.** When a scan reaches a share whose root
+  has `.dedupe2/hashes.sqlite` with a matching volume id, the app imports
+  rows whose relative path, size and mtime match what it sees over SMB.
+  Those files cost no reads. Changed or new files are hashed on the Mac as
+  usual, or by the next NAS run.
+- **Skip Synology system folders:**
+  - `@eaDir`: Synology's own thumbnails, which would otherwise look like
+    thousands of photos;
+  - `#recycle` and `#snapshot`;
+  - `.dedupe2`.
+
+  The Mac-side scan should skip the same folders.
+
+### Installing it on the Synology
+
+1. Find the CPU: DSM -> Info Center, or `uname -m` over SSH. Most "plus"
+   models are `x86_64`; many value models are `aarch64`.
+2. Build a static binary on the Mac:
+   ```
+   cargo zigbuild --release --bin dedupe2-hasher --target x86_64-unknown-linux-musl
+   ```
+   Use `aarch64-unknown-linux-musl` for ARM models. Static musl means
+   nothing to install on DSM.
+3. In DSM: Control Panel -> Terminal & SNMP -> **Enable SSH**, then copy
+   the binary to a folder outside the photo share, e.g.
+   `/volume1/homes/<you>/bin/`.
+4. Run it once, at low priority so the NAS stays responsive:
+   ```
+   nice -n 19 ionice -c3 ~/bin/dedupe2-hasher /volume1/photos
+   ```
+5. To keep it current: DSM -> Control Panel -> Task Scheduler -> Create ->
+   Scheduled Task -> User-defined script, running the same command nightly.
+   Later runs only hash new or changed files.
+
+Docker (Container Manager) also works on models that support it, but a
+static binary runs on every model and has fewer moving parts.
+
+### Risks to verify on the real NAS
+
+- **mtime agreement:** the NAS's local `stat` and the Mac's SMB view must
+  report the same mtime, or every import misses. Measure both and compare
+  at the precision SMB preserves.
+- **Unicode filenames:** names written from macOS may be NFD on disk.
+  Normalize to NFC on both sides (part of issue 2).
+- **Hash speed on low-end CPUs:** BLAKE3 on an ARM or Celeron NAS may be
+  slower than its disks. Measure; use one thread per disk.
+- **Permissions:** the account running the hasher needs read access to the
+  share and write access to `.dedupe2/` only.
+
+### Done when
+
+- `dedupe2-hasher` builds for `x86_64` and `aarch64` musl, with a
+  documented install.
+- A Mac scan of a share the NAS has hashed reads zero bytes for unchanged
+  files, verified by the counting reader from issue 2.
+- `@eaDir`, `#recycle` and `#snapshot` are skipped on both sides.
+- The README gains a "Synology" section.
