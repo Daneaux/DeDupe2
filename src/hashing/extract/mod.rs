@@ -16,10 +16,10 @@ pub const SHALLOW_PREFIX: usize = 64 * 1024;
 /// records mean "possibly identical", different ones mean "definitely not".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShallowRecord {
-    /// `decoded`: BLAKE3 of the first [`SHALLOW_PREFIX`] bytes of the
-    /// file's image-data stream (metadata excluded). Not decoded: BLAKE3 of
-    /// the first [`SHALLOW_PREFIX`] raw bytes of the file.
-    pub digest: Digest,
+    /// `decoded`: 64-bit hash of the first [`SHALLOW_PREFIX`] bytes of the
+    /// file's image-data stream (metadata excluded). Not decoded: of the
+    /// first [`SHALLOW_PREFIX`] raw bytes of the file.
+    pub hash: u64,
     /// Whether the format was recognized and its image data located.
     pub decoded: bool,
 }
@@ -30,10 +30,14 @@ pub struct FullRecord {
     pub size: u64,
     /// BLAKE3 of the whole file.
     pub bytes: Digest,
+    /// Legacy-compatible 64-bit seahash of the whole file.
+    pub bytes_sea: u64,
     /// BLAKE3 of the whole image-data stream (metadata excluded), when the
     /// format was recognized. Two files with equal `image_data` hold the same
     /// picture, even if their metadata differs.
     pub image_data: Option<Digest>,
+    /// Legacy-compatible 64-bit seahash of the image-data stream.
+    pub image_sea: Option<u64>,
     /// The shallow record, computed in the same pass. Always equal to what
     /// [`shallow`] returns for the same file.
     pub shallow: ShallowRecord,
