@@ -282,6 +282,9 @@ Simplifications decided while planning:
   each refusal.
 - An interrupted move (pending event) is reconciled on startup, for both
   rename and cross-volume copy, with tests for each crash point.
+- The existing cache is imported: a previously hashed, unchanged file needs
+  no reads after the import, and the new 64 KB and full seahash values are
+  identical to the old code's for every test fixture.
 
 ## 3. WP2 — Hash the Synology share on the Synology
 
