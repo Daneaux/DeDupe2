@@ -40,7 +40,7 @@ can drive it.
 | **Organize** | Move or copy a tree into a destination laid out by capture date, using a template such as `YYYY/MM-DD <folder description>`. Files that already exist at the destination are left where they are. |
 | **Verify** | Check that every file sits in the folder its capture date implies, and re-home the ones that don't. |
 | **Similar** | Find visually similar images (resized, recompressed, edited) by perceptual hash, within one tree or between two, and decide per row which copy to keep. |
-| **Settings** | Choose where the scan cache lives, save it now, or clear it. |
+| **Settings** | See where the hash database lives and what it holds; move it, tidy it, or clear it. |
 
 ## How duplicates are decided
 
@@ -50,13 +50,17 @@ is proven identical to a copy that stays:
 
 1. A hash of the first 64 KB of each file's image data (metadata stripped)
    nominates candidates.
-2. Each candidate pair is then proven by full content: identical bytes,
-   identical complete image data (so a copy whose only difference is edited
-   EXIF still counts), or identical decoded pixels.
-3. Right before moving, each file is checked again against its keeper. A
-   keeper that has gone, a file that changed since the scan, the same file
-   reached by two paths (hard link, case variant), and anything that can't
-   be fully read all mean the file stays where it is.
+2. Each candidate pair is then proven by full content (the deep scan):
+   identical bytes, or identical complete image data, so a copy whose only
+   difference is edited EXIF still counts. Pictures that only decode to the
+   same pixels from different encodings are *not* proven, and stay.
+3. Right before moving, the proof is checked again from the database,
+   without re-reading either file: both full results must be stored and
+   still prove the same picture, and both files must still have the size
+   and modification time they had when proven. A keeper that has gone, a
+   file that changed since the scan, the same file reached by two paths
+   (hard link, case variant), and anything never fully read all mean the
+   file stays where it is.
 
 Files that can't be read or decoded are never treated as duplicates of each
 other. When identical copies differ only in metadata, the one with an
@@ -65,9 +69,15 @@ embedded capture date wins, then the larger file, then the shorter name.
 The **Similar** tab is the exception by design: similar images are *not*
 identical, and you choose which to keep.
 
-Every move is copy, then byte-verify, then remove the source. A failure at
-any step leaves the source untouched, and existing files are never
-overwritten: name collisions get a ` (1)` suffix.
+A move within one volume is a rename (no bytes copied); across volumes it
+is copy, then verify against the stored BLAKE3 digest, then remove the
+source. A failure at any step leaves the source untouched, and existing
+files are never overwritten: name collisions get a ` (1)` suffix.
+
+Every move, copy, purge and delete is logged in the database before it
+touches the disk and marked done (or failed) after. If the app stops in
+between, the next start settles the move from what is on disk; when both
+copies exist and differ, both are kept and the move is reported.
 
 ## Supported formats
 
@@ -89,17 +99,24 @@ Ambiguous names such as `07-08-2013` (7 August or 8 July?) are left undated
 rather than guessed. Month-only dates go into a folder without a day: with
 `YYYY/MM-DD <folder description>`, `July 2013 trip` becomes `2013/07 trip`.
 
-## The scan cache
+## The hash database
 
-Hashes, dates and perceptual fingerprints are cached per file, so a second
-scan of the same drive is fast. An entry is recomputed only when the file's
-size or modification time changes. Entries are keyed by volume, so an
-external drive keeps its cache wherever it's mounted. A damaged cache file
-is ignored and rebuilt.
+Every file is hashed at most once: the 64 KB hash, the full-content
+digests, the capture date and the perceptual fingerprints are stored in a
+SQLite database as soon as they are known, and reused by every tab and every
+later run until the file's size or modification time changes. Files are
+keyed by volume and path within it, so an external drive keeps its results
+wherever it's mounted. The database also holds the log of every move.
+
+The database lives at the path in the settings file, else
+`$DEDUPE2_CACHE`, else the default below. On start the old scan cache
+(`scan-cache.bin`, next to the default database) is imported once; it is
+never modified or deleted. If the database can't be opened, it is left
+alone and the app runs with an in-memory database.
 
 | Variable | Default (macOS / Linux) |
 |---|---|
-| `DEDUPE2_CACHE` | `~/Library/Caches/dedupe2/scan-cache.bin` / `~/.cache/dedupe2/scan-cache.bin` |
+| `DEDUPE2_CACHE` | `~/Library/Caches/dedupe2/hashes.sqlite` / `~/.cache/dedupe2/hashes.sqlite` |
 | `DEDUPE2_SETTINGS` | `~/Library/Application Support/dedupe2/settings.json` / `~/.config/dedupe2/settings.json` |
 | `DEDUPE2_PORT` | `3000` (`--port` takes precedence) |
 
@@ -115,10 +132,11 @@ cargo clippy --all-targets
 
 Tests use the sample files in `tests/TestImages`. Layout:
 
-- `src/scanner/`: discovery, hashing, comparison, similarity, and the scan cache
-- `src/filemover/`: everything that moves files; `safe_fs.rs` is the only code that copies, renames or removes them
+- `src/hashing/`: the hashing service, the only code that reads files to identify them: file identity, extraction, the SQLite store, the move journal, and the old-cache import
+- `src/scanner/`: discovery, comparison and similarity, all through the hashing service
+- `src/filemover/`: the move workflows; every move goes through the journal (`hashing::moves`), and `safe_fs.rs` is the only code that copies, renames or removes files
 - `src/exif/`: capture-date extraction
-- `src/image_reader/`: format detection, image-data extraction, decoding, thumbnails
+- `src/image_reader/`: format detection, decoding, perceptual hashes, thumbnails (its old image-data hash functions are compiled for tests only, as the oracle the extractors must match)
 - `src/web/`: the axum app; one module per tab in `pages/`
 
 One commit only reformats the code. To keep it out of `git blame`:
