@@ -121,6 +121,9 @@ pub struct Identity {
     memo: Mutex<HashMap<(u64, String), Slot>>,
     /// The expensive part of a mount lookup: decide its volume id.
     probe: Box<Probe>,
+    /// Folders bound to a volume id ([`Identity::with_root`]), by canonical
+    /// path, deepest first.
+    roots: Vec<(PathBuf, VolumeId)>,
 }
 
 /// One memo entry: empty until its mount is probed.
@@ -222,7 +225,75 @@ impl Identity {
         Self {
             memo: Mutex::new(HashMap::new()),
             probe: Box::new(probe),
+            roots: Vec::new(),
         }
+    }
+
+    /// An `Identity` that names everything under `root` relative to `root`,
+    /// with volume id `volume`; everything else is named as by
+    /// [`Identity::new`].
+    ///
+    /// This is how the Synology hasher names a share from the inside:
+    /// `/volume1/photos` bound to the share's `share:<uuid>` (from its
+    /// `.dedupe2/volume-id`) names `/volume1/photos/2020/a.jpg` exactly as
+    /// the Mac names `/Volumes/photos/2020/a.jpg` over SMB. `root` must
+    /// exist; it is canonicalized, so a symlinked spelling binds the same
+    /// folder.
+    pub fn with_root(root: &Path, volume: VolumeId) -> io::Result<Self> {
+        let mut identity = Self::new();
+        identity.bind_root(root, volume)?;
+        Ok(identity)
+    }
+
+    /// Bind one more folder (see [`Identity::with_root`]). When bound
+    /// folders nest, the deepest one names a path.
+    pub fn bind_root(&mut self, root: &Path, volume: VolumeId) -> io::Result<()> {
+        let root = fs::canonicalize(root)?;
+        if !fs::metadata(&root)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a folder", root.display()),
+            ));
+        }
+        self.roots.retain(|(r, _)| *r != root);
+        self.roots.push((root, volume));
+        self.roots
+            .sort_by_key(|(r, _)| std::cmp::Reverse(r.components().count()));
+        Ok(())
+    }
+
+    /// The bound root holding `path` (canonical), if any.
+    fn bound(&self, path: &Path) -> Option<(&Path, &VolumeId)> {
+        self.roots
+            .iter()
+            .find(|(root, _)| path.starts_with(root))
+            .map(|(root, volume)| (root.as_path(), volume))
+    }
+
+    /// `path` (canonical, under a bound root) named relative to that root.
+    fn bound_ref(&self, path: &Path) -> Option<io::Result<FileRef>> {
+        let (root, volume) = self.bound(path)?;
+        Some(rel_below(path, root).map(|rel_path| FileRef {
+            volume: volume.clone(),
+            rel_path,
+        }))
+    }
+
+    /// The root of the volume holding `path` and its id: the bound root
+    /// ([`Identity::with_root`]), or else the mount point (where relative
+    /// paths start). `None` when the volume's root isn't reachable from
+    /// here (a Linux bind mount of a subfolder of a filesystem).
+    pub fn volume_root(&self, path: &Path) -> io::Result<Option<(VolumeId, PathBuf)>> {
+        let path = fs::canonicalize(path)?;
+        if let Some((root, volume)) = self.bound(&path) {
+            return Ok(Some((volume.clone(), root.to_path_buf())));
+        }
+        let stat = FileStat::of(&fs::metadata(&path)?);
+        let mount = self.mount_for(&path, stat.dev)?;
+        Ok(mount
+            .prefix
+            .is_empty()
+            .then(|| (mount.volume.clone(), mount.info.mount_point.clone())))
     }
 
     /// `stat` a path and name it. Errors when the path doesn't exist or
@@ -234,6 +305,13 @@ impl Identity {
     pub fn locate(&self, path: &Path) -> io::Result<Located> {
         let path = fs::canonicalize(path)?;
         let stat = FileStat::of(&fs::metadata(&path)?);
+        if let Some(file) = self.bound_ref(&path) {
+            return Ok(Located {
+                file: file?,
+                path,
+                stat,
+            });
+        }
         let mount = self.mount_for(&path, stat.dev)?;
         let file = FileRef {
             volume: mount.volume.clone(),
@@ -266,6 +344,13 @@ impl Identity {
                 format!("{} has `.`, `..` or non-UTF-8 parts", path.display()),
             )
         })?;
+        if let Some(file) = self.bound_ref(&canonical) {
+            let file = file?;
+            return Ok(FileRef {
+                rel_path: join_rel(&file.rel_path, &tail),
+                volume: file.volume,
+            });
+        }
         let stat = FileStat::of(&fs::metadata(&canonical)?);
         let mount = self.mount_for(&canonical, stat.dev)?;
         Ok(FileRef {
@@ -285,6 +370,9 @@ impl Identity {
         if normalize_rel_path(Path::new(&file.rel_path)).as_deref() != Some(file.rel_path.as_str())
         {
             return None;
+        }
+        if let Some((root, _)) = self.roots.iter().find(|(_, v)| *v == file.volume) {
+            return Some(find_on_disk(root, &file.rel_path));
         }
         let known = self
             .known_mounts()
@@ -367,6 +455,24 @@ fn find_on_disk(base: &Path, rel: &str) -> PathBuf {
         }
     }
     cur
+}
+
+/// `path` relative to `root` (an ancestor), as a stored relative path.
+fn rel_below(path: &Path, root: &Path) -> io::Result<String> {
+    let rest = path.strip_prefix(root).map_err(io::Error::other)?;
+    normalize_rel_path(rest).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a valid UTF-8 path", path.display()),
+        )
+    })
+}
+
+/// Where a stored relative path lives below `root`: `root/rel`, or the
+/// directory entries that equal it after NFC (macOS may have written the
+/// name as NFD). `rel` must already be a valid stored path.
+pub(crate) fn path_below(root: &Path, rel: &str) -> PathBuf {
+    find_on_disk(root, rel)
 }
 
 fn join_rel(a: &str, b: &str) -> String {

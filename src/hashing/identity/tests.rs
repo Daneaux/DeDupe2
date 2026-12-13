@@ -607,3 +607,137 @@ fn share_marker_concurrent_creators_agree() {
     assert!(ids.iter().all(|i| *i == ids[0]), "{ids:?}");
     assert_eq!(read_share_marker(&root).unwrap(), Some(ids[0].clone()));
 }
+
+// ---- share-rooted identity (with_root) -------------------------------------
+
+/// The same tree at `root`: `2020/a.jpg`, an NFD-named file and a nested
+/// folder.
+fn share_tree(root: &Path) {
+    fs::create_dir_all(root.join("2020/Trip")).unwrap();
+    write(&root.join("2020/a.jpg"), b"a");
+    write(&root.join("2020").join(NFD_NAME), b"cafe");
+    write(&root.join("2020/Trip/b.jpg"), b"b");
+}
+
+#[test]
+fn share_rooted_identity_names_alike_from_two_mount_points() {
+    let dir = tempfile::tempdir().unwrap();
+    // "/volume1/photos" on the NAS and "/Volumes/photos" on the Mac: two
+    // copies of one tree, plus a symlinked spelling of the first.
+    let nas = dir.path().join("volume1/photos");
+    let mac = dir.path().join("Volumes/photos");
+    share_tree(&nas);
+    share_tree(&mac);
+    let link = dir.path().join("photos-link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&nas, &link).unwrap();
+    #[cfg(not(unix))]
+    share_tree(&link);
+    let share = create_share_marker(&nas).unwrap();
+
+    let on_nas = Identity::with_root(&nas, share.clone()).unwrap();
+    let on_mac = Identity::with_root(&mac, share.clone()).unwrap();
+    let via_link = Identity::with_root(&link, share.clone()).unwrap();
+    for rel in ["2020/a.jpg", "2020/Trip/b.jpg"] {
+        let a = on_nas.locate(&nas.join(rel)).unwrap().file;
+        let b = on_mac.locate(&mac.join(rel)).unwrap().file;
+        let c = via_link.locate(&link.join(rel)).unwrap().file;
+        assert_eq!(a.volume, share);
+        assert_eq!(a.rel_path, rel);
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        // Through the symlink on the NAS side too.
+        assert_eq!(on_nas.locate(&link.join(rel)).unwrap().file, a);
+    }
+    // NFD on disk is stored as NFC, on both sides.
+    let nfd_nas = on_nas.locate(&nas.join("2020").join(NFD_NAME)).unwrap();
+    let nfd_mac = on_mac.locate(&mac.join("2020").join(NFD_NAME)).unwrap();
+    assert_eq!(nfd_nas.file.rel_path, format!("2020/{NFC_NAME}"));
+    assert_eq!(nfd_nas.file, nfd_mac.file);
+    // The root itself is the volume root.
+    assert_eq!(on_nas.locate(&nas).unwrap().file.rel_path, "");
+
+    // Each side resolves a shared name to its own copy (the NFD entry is
+    // found; APFS may also accept the NFC spelling directly).
+    let resolved = on_mac.resolve(&nfd_nas.file).unwrap();
+    assert!(resolved.starts_with(canon(&mac)));
+    assert_eq!(fs::read(&resolved).unwrap(), b"cafe");
+    assert_eq!(
+        on_nas.resolve(&on_mac.locate(&mac.join("2020/a.jpg")).unwrap().file),
+        Some(canon(&nas.join("2020/a.jpg")))
+    );
+    // Names of missing files agree with a later locate.
+    let named = on_mac.name(&mac.join("2021/new.jpg")).unwrap();
+    assert_eq!(named.volume, share);
+    assert_eq!(named.rel_path, "2021/new.jpg");
+    // The volume root is the bound folder.
+    assert_eq!(
+        on_mac.volume_root(&mac.join("2020/a.jpg")).unwrap(),
+        Some((share.clone(), canon(&mac)))
+    );
+}
+
+#[test]
+fn share_rooted_identity_leaves_other_paths_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("share");
+    share_tree(&root);
+    let outside = dir.path().join("outside.jpg");
+    write(&outside, b"o");
+    // A sibling whose name extends the root's is not under it.
+    let sibling = dir.path().join("share2");
+    fs::create_dir(&sibling).unwrap();
+    write(&sibling.join("s.jpg"), b"s");
+    let share = VolumeId::new("share:123e4567-e89b-42d3-a456-426614174000");
+    let bound = Identity::with_root(&root, share.clone()).unwrap();
+    let plain = Identity::new();
+    for p in [&outside, &sibling.join("s.jpg")] {
+        let got = bound.locate(p).unwrap().file;
+        assert_ne!(got.volume, share);
+        assert_eq!(got, plain.locate(p).unwrap().file);
+        assert_eq!(bound.name(p).unwrap(), plain.name(p).unwrap());
+    }
+    // Errors: a missing root, a file as root.
+    assert!(Identity::with_root(&dir.path().join("missing"), share.clone()).is_err());
+    assert!(Identity::with_root(&outside, share).is_err());
+}
+
+#[test]
+fn nested_bound_roots_deepest_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    share_tree(dir.path());
+    let outer = VolumeId::new("share:00000000-0000-4000-8000-000000000001");
+    let inner = VolumeId::new("share:00000000-0000-4000-8000-000000000002");
+    let mut id = Identity::with_root(dir.path(), outer.clone()).unwrap();
+    id.bind_root(&dir.path().join("2020/Trip"), inner.clone())
+        .unwrap();
+    let b = id.locate(&dir.path().join("2020/Trip/b.jpg")).unwrap().file;
+    assert_eq!((b.volume, b.rel_path.as_str()), (inner, "b.jpg"));
+    let a = id.locate(&dir.path().join("2020/a.jpg")).unwrap().file;
+    assert_eq!((a.volume, a.rel_path.as_str()), (outer, "2020/a.jpg"));
+}
+
+#[test]
+fn smb_mount_with_marker_is_share_rooted_at_the_mount_point() {
+    // What the Mac sees for `/Volumes/photos` over SMB: the probe reads the
+    // marker at the mount point, and relative paths start there.
+    let dir = tempfile::tempdir().unwrap();
+    let mp = canon(dir.path());
+    share_tree(&mp);
+    let share = create_share_marker(&mp).unwrap();
+    let i = info(&mp, "smbfs", "//user@nas.local/photos");
+    let volume = volume_id_from(&i, true, || panic!("no diskutil for shares"));
+    assert_eq!(volume, share);
+    let m = Mount::new(0, String::new(), i, volume);
+    assert_eq!(m.prefix, "", "share ids never carry a bind-mount prefix");
+    assert_eq!(m.rel_of(&mp.join("2020/a.jpg"), 0).unwrap(), "2020/a.jpg");
+    assert_eq!(m.path_for("2020/a.jpg"), Some(mp.join("2020/a.jpg")));
+
+    // The same through a whole Identity whose probe fakes the share: the
+    // volume root is the mount point the probe saw.
+    let probed = Identity::with_probe(move |_| share.clone());
+    let (id, root) = probed.volume_root(&mp.join("2020/a.jpg")).unwrap().unwrap();
+    assert!(id.as_str().starts_with("share:"));
+    let rel = probed.locate(&mp.join("2020/a.jpg")).unwrap().file.rel_path;
+    assert_eq!(root.join(&rel), mp.join("2020/a.jpg"));
+}

@@ -114,9 +114,15 @@ pub struct HashService {
 
 impl HashService {
     pub fn new(store: Store) -> Self {
+        Self::with_identity(store, Identity::new())
+    }
+
+    /// A service naming files with `identity`, e.g. one bound to a share
+    /// root with [`Identity::with_root`] (the Synology hasher).
+    pub fn with_identity(store: Store, identity: Identity) -> Self {
         Self {
             store,
-            identity: Identity::new(),
+            identity,
             reused: AtomicUsize::new(0),
             computed: AtomicUsize::new(0),
         }
