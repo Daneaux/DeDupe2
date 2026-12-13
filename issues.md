@@ -302,8 +302,63 @@ Simplifications decided while planning:
 
 ## 3. WP2 — Hash the Synology share on the Synology
 
-**Status:** open. Depends on issue 2 (the hashing service, the SQLite store
-and the shared volume identity).
+**Status:** implemented and tested on macOS (2026-12-12); still to verify on
+the real NAS (below). Depends on issue 2 (the hashing service, the SQLite
+store and the shared volume identity).
+
+Done:
+- **Share-rooted identity:** `Identity::with_root(root, VolumeId)` names
+  everything under `root` relative to it with that id, so
+  `/volume1/photos/2020/a.jpg` on the NAS and `/Volumes/photos/2020/a.jpg`
+  on the Mac are both `share:<uuid>` + `2020/a.jpg` (NFC). On the Mac an SMB
+  mount with a marker already resolves to `share:<uuid>` relative to the
+  mount point (unchanged). `HashService::with_identity` builds a service
+  over it.
+- **Exclusions:** `collect_image_files` and the library-merge walk skip
+  `@eaDir`, `#recycle`, `#snapshot` and `.dedupe2` (case-insensitive).
+- **`dedupe2-hasher <share-root> [--init] [--shallow-only] [--threads N]`**
+  (`src/hasher.rs`, `src/bin/dedupe2-hasher.rs`): needs
+  `.dedupe2/volume-id` (created only with `--init`; a marker that isn't a
+  UUID is never overwritten); refuses a database recording another share
+  id; full stage by default, plus capture dates from the in-process
+  readers only (no exiftool; "no date" is not stored, so the Mac's exiftool
+  still gets a chance). Progress on stderr every 5 s, a final summary,
+  exit 0 / 1 (fatal) / 2 (usage). Ends with a WAL checkpoint and
+  `journal_mode=DELETE`: one file, no `-wal`/`-shm`.
+- **Mac import** (`HashService::use_share_results`, called by scans, the
+  date verify and the Similar scan): opens the share database with
+  `mode=ro&immutable=1`; requires its `meta.share_id` to equal the Mac's
+  volume id; imports rows (stat, shallow, unreadable, capture date,
+  content with seahash + BLAKE3) only for files the Mac sees with the same
+  size and an mtime within ±1 s, storing the Mac's own stat; fills only
+  missing results of unchanged Mac rows, replaces outdated ones, never
+  touches purgatory/deleted rows, refuses rows contradicting stored hashes.
+  Skipped while the hasher writes (`-wal`/`-journal` present, or the file
+  changes during the read) and when corrupt (warning). Re-imported only
+  when the database's size or mtime changes (schema v2 `share_imports`, per
+  folder).
+- Tests: identity from two "mount points", the hasher on a fixture share
+  (skipped folders, refusals, writes only inside `.dedupe2` by tree
+  snapshot, resumable, single-file database, binary exit codes, dates
+  without exiftool), the Mac import (reused with no reads, changed files
+  re-read, tolerance, wrong share id, corrupt database, byte-for-byte
+  read-only, re-import on change only), and `scan_trees` reporting
+  0 computed for a pre-hashed share. The suite also passes with no
+  exiftool or diskutil on PATH.
+
+Still to do on the real NAS:
+- Build for `x86_64`/`aarch64` musl with `cargo zigbuild` (not compiled
+  for Linux here; the Linux-only code is `#[cfg]`-gated, and the lib's
+  bundled SQLite and image crates must cross-compile).
+- Measure mtime agreement (NAS `stat` vs Mac over SMB) to confirm ±1 s is
+  enough and not too loose; and that the share's own `stat` doesn't change
+  for files the Mac merely read.
+- Confirm the Mac sees `.dedupe2/volume-id` at the SMB mount root (a mount
+  of a subfolder of the share won't), and that an SMB mount reports the
+  database's size/mtime changes after a nightly run.
+- Hash speed (BLAKE3 + seahash) on the NAS CPU; pick `--threads`.
+- Permissions: the scheduled task's user needs read on the share and
+  write on `.dedupe2/` only; files it creates must stay readable over SMB.
 
 ### Goal
 

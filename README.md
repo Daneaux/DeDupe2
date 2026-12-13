@@ -120,6 +120,64 @@ alone and the app runs with an in-memory database.
 | `DEDUPE2_SETTINGS` | `~/Library/Application Support/dedupe2/settings.json` / `~/.config/dedupe2/settings.json` |
 | `DEDUPE2_PORT` | `3000` (`--port` takes precedence) |
 
+Scans never enter Synology's `@eaDir` (thumbnails), `#recycle` and
+`#snapshot` folders, or DeDupe2's own `.dedupe2` folder.
+
+## Synology
+
+Proving duplicates reads every byte of each candidate once; for a 2 TB
+share over the network that is hours. `dedupe2-hasher` does the reading on
+the NAS instead, at disk speed, and the Mac uses its results.
+
+It only reads photos and only writes inside `<share>/.dedupe2/`: the share
+id (`volume-id`) and the results (`hashes.sqlite`).
+
+1. **Find the CPU**: DSM → Info Center, or `uname -m` over SSH. Most "plus"
+   models are `x86_64`; many value models are `aarch64`.
+2. **Build a static binary on the Mac** (needs
+   [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and the
+   Rust target):
+   ```bash
+   cargo zigbuild --release --target x86_64-unknown-linux-musl --bin dedupe2-hasher
+   # ARM models:
+   cargo zigbuild --release --target aarch64-unknown-linux-musl --bin dedupe2-hasher
+   ```
+   The binary is `target/<target>/release/dedupe2-hasher`. It's static, so
+   nothing needs installing on DSM.
+3. **Enable SSH**: DSM → Control Panel → Terminal & SNMP → Enable SSH
+   service. Copy the binary to a folder outside the photo share, for
+   example `scp target/x86_64-unknown-linux-musl/release/dedupe2-hasher
+   you@nas:~/bin/` (`/volume1/homes/you/bin/`), then
+   `chmod +x ~/bin/dedupe2-hasher`.
+4. **First run**, at low priority so the NAS stays responsive. `--init`
+   creates the share id the first time (later runs don't need it):
+   ```bash
+   nice -n 19 ionice -c3 ~/bin/dedupe2-hasher /volume1/photos --init
+   ```
+   Progress goes to stderr every few seconds (files done, MB/s), then a
+   summary: files, reused, computed, unreadable, elapsed. Options:
+   `--shallow-only` (the quick 64 KB stage only), `--threads N` (files at
+   once; about one per disk is a good start on a NAS). Without `--init` on
+   a share that has no id it stops and says so. Exit code 0 on success.
+5. **Keep it current**: DSM → Control Panel → Task Scheduler → Create →
+   Scheduled Task → User-defined script, nightly, as a user who can read
+   the share and write its `.dedupe2` folder:
+   ```bash
+   nice -n 19 ionice -c3 /volume1/homes/you/bin/dedupe2-hasher /volume1/photos
+   ```
+   Reruns only read new or changed files, and an interrupted run picks up
+   where it stopped.
+
+**On the Mac** nothing needs setting up. Mount the share as usual
+(`/Volumes/photos`); the Mac reads the same `.dedupe2/volume-id`, so files
+get the same names on both sides. Before a scan reads anything on the
+share, the app imports the NAS's results for every file whose size matches
+and whose modification time is within 1 second of what the NAS recorded;
+those files are not read at all. Changed or new files are read on the Mac
+as usual (or by the next NAS run). The share's database is opened
+read-only and never modified; it is imported again only when it changes,
+and skipped while the hasher is writing it.
+
 ## Development
 
 ```bash
@@ -138,6 +196,7 @@ Tests use the sample files in `tests/TestImages`. Layout:
 - `src/exif/`: capture-date extraction
 - `src/image_reader/`: format detection, decoding, perceptual hashes, thumbnails (its old image-data hash functions are compiled for tests only, as the oracle the extractors must match)
 - `src/web/`: the axum app; one module per tab in `pages/`
+- `src/hasher.rs`, `src/bin/dedupe2-hasher.rs`: the Synology hasher; `src/hashing/share.rs`: the Mac importing its results
 
 One commit only reformats the code. To keep it out of `git blame`:
 
