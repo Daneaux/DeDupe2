@@ -644,11 +644,76 @@ mod tests {
 
         assert_eq!(service.capture_date(&blank).unwrap(), None);
         let (_, row) = service.observe(&blank).unwrap();
+        if exiftool_available() {
+            assert_eq!(
+                row.capture_date,
+                Some(None),
+                "\"no date\" is remembered once exiftool has answered"
+            );
+            let before = service.stats();
+            assert_eq!(service.capture_date(&blank).unwrap(), None);
+            assert_eq!(service.stats().since(&before).reused, 1, "served stored");
+        } else {
+            assert_eq!(
+                row.capture_date, None,
+                "without exiftool, \"no date\" is not stored"
+            );
+            let before = service.stats();
+            assert_eq!(service.capture_date(&blank).unwrap(), None);
+            assert_eq!(
+                service.stats().since(&before),
+                ServiceStats::default(),
+                "asked again, nothing stored"
+            );
+            let (_, row) = service.observe(&blank).unwrap();
+            assert_eq!(row.capture_date, None);
+        }
+    }
+
+    /// Whether an `exiftool` binary runs here (CI images may lack it).
+    fn exiftool_available() -> bool {
+        std::process::Command::new("exiftool")
+            .arg("-ver")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn in_process_dates_store_found_dates_and_never_store_no_date() {
+        // The hasher's mode (no exiftool on the NAS): same result whether or
+        // not exiftool is installed, because it is never asked.
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let blank = dir.path().join("blank.jpg");
+        std::fs::write(&blank, b"no metadata").unwrap();
+        let service = HashService::in_memory().unwrap();
+
+        let date = service.capture_date_in_process(&photo).unwrap();
+        assert!(
+            date.as_deref().is_some_and(|d| d.starts_with("2022-08-17")),
+            "{date:?}"
+        );
+        let (_, row) = service.observe(&photo).unwrap();
         assert_eq!(
             row.capture_date,
-            Some(None),
-            "\"no date\" is remembered too"
+            Some(date.clone()),
+            "a found date is stored"
         );
+        let before = service.stats();
+        assert_eq!(service.capture_date_in_process(&photo).unwrap(), date);
+        assert_eq!(service.stats().since(&before).reused, 1);
+
+        for _ in 0..2 {
+            let before = service.stats();
+            assert_eq!(service.capture_date_in_process(&blank).unwrap(), None);
+            assert_eq!(
+                service.stats().since(&before),
+                ServiceStats::default(),
+                "\"no date\" is asked again each time"
+            );
+            let (_, row) = service.observe(&blank).unwrap();
+            assert_eq!(row.capture_date, None, "and never stored");
+        }
     }
 
     #[test]

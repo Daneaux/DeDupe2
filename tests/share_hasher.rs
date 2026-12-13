@@ -373,6 +373,41 @@ fn hasher_command_line() {
 }
 
 #[test]
+fn hasher_dates_without_exiftool_store_dates_but_not_no_date() {
+    // Same outcome whether or not exiftool is installed: the hasher never
+    // asks it.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("photos");
+    put(&root, "2020/dated.jpg", "jpg-exif-mod/image1.JPG");
+    fs::write(root.join("2020/undated.jpg"), b"no metadata at all").unwrap();
+    let first = run(&init(&root), &quiet).unwrap();
+    assert_eq!((first.files, first.dated), (2, 1), "{first:?}");
+
+    let db = read_share_db(&share_db_path(&root), "").unwrap();
+    let row = |rel: &str| db.rows.iter().find(|r| r.rel_path == rel).unwrap();
+    assert!(
+        matches!(&row("2020/dated.jpg").capture_date, Some(Some(d)) if d.starts_with("2022-08-17"))
+    );
+    assert_eq!(
+        row("2020/undated.jpg").capture_date,
+        None,
+        "\"no date\" is left for the Mac (and its exiftool) to decide"
+    );
+
+    // A rerun asks the in-process readers again for the undated file only;
+    // the stored date is reused and the result is the same.
+    let again = run(&HasherOptions::new(&root), &quiet).unwrap();
+    assert_eq!((again.computed, again.dated), (0, 1), "{again:?}");
+    let db = read_share_db(&share_db_path(&root), "").unwrap();
+    let undated = db
+        .rows
+        .iter()
+        .find(|r| r.rel_path == "2020/undated.jpg")
+        .unwrap();
+    assert_eq!(undated.capture_date, None);
+}
+
+#[test]
 fn hasher_binary_exit_codes_and_messages() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("photos");
