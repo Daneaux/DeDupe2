@@ -1,6 +1,7 @@
+#[cfg(test)]
 mod bytes;
-mod hash;
 mod heic;
+#[cfg(test)]
 mod isobmff;
 mod jpg;
 mod movie;
@@ -15,17 +16,22 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-pub use bytes::read_bytes;
-pub use hash::{
-    hash_all_bytes, hash_first_n_bytes, hash_image_data, hash_image_data_all, hash_image_data_n,
-    hash_image_data_status,
-};
 pub use phash::{
     distance, distance_of, gradient_hash_of, lossy_kind, mean_chroma, phash, phash_of, Phash,
     DHASH_SIMILAR_MAX_DISTANCE, SIMILAR_MAX_DISTANCE,
 };
 pub use thumb::thumbnail_jpeg;
-pub use types::{ImageData, ImageReaderError, PixelData, ReadLimit};
+#[cfg(test)]
+pub(crate) use types::ReadLimit;
+pub use types::{ImageData, ImageReaderError, PixelData};
+
+/// The old image-data extraction and hash functions. Production code
+/// identifies files only through [`crate::hashing`]; these stay compiled
+/// for tests, where they are the oracle the hashing extractors must match.
+#[cfg(test)]
+pub(crate) mod oracle;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileType {
@@ -71,26 +77,6 @@ fn read_image_inner(path: &Path) -> Result<ImageData, ImageReaderError> {
     }
 }
 
-pub fn read_image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
-    contain_decoder_panics(|| read_image_data_inner(path, limit))
-}
-
-fn read_image_data_inner(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
-    let primary = detect_file_type(path);
-    let primary_kind = primary.as_ref().ok().copied();
-    let first = match primary {
-        Ok(kind) => dispatch_image_data(path, kind, limit),
-        Err(e) => Err(e),
-    };
-    match first {
-        Ok(data) => Ok(data),
-        Err(first_err) => match rescue_kind(path, primary_kind) {
-            Some(kind) => dispatch_image_data(path, kind, limit).map_err(|_| first_err),
-            None => Err(first_err),
-        },
-    }
-}
-
 fn dispatch_read_image(path: &Path, kind: FileType) -> Result<ImageData, ImageReaderError> {
     match kind {
         FileType::Jpg => jpg::decode(path),
@@ -99,21 +85,6 @@ fn dispatch_read_image(path: &Path, kind: FileType) -> Result<ImageData, ImageRe
         FileType::Heic => heic::decode(path),
         FileType::Movie => movie::decode(path),
         FileType::Raw => raw::decode(path),
-    }
-}
-
-fn dispatch_image_data(
-    path: &Path,
-    kind: FileType,
-    limit: ReadLimit,
-) -> Result<Vec<u8>, ImageReaderError> {
-    match kind {
-        FileType::Jpg => jpg::image_data(path, limit),
-        FileType::Png => png::image_data(path, limit),
-        FileType::Raster => raster::image_data(path, limit),
-        FileType::Heic => heic::image_data(path, limit),
-        FileType::Movie => movie::image_data(path, limit),
-        FileType::Raw => raw::image_data(path, limit),
     }
 }
 

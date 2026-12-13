@@ -6,9 +6,9 @@ use super::journal::{op_for, Journal};
 use super::naming::{file_name, NameRegistry};
 use super::{FileMoverError, Operation, Progress};
 use crate::exif::CreationDate;
-use crate::hashing::extract::ShallowRecord;
 use crate::hashing::moves::MoveOp;
 use crate::hashing::HashService;
+use crate::hashing::ShallowRecord;
 use crate::image_reader::collect_image_files;
 use crate::scanner::compare::{deep_scan_pairs, DupPair};
 

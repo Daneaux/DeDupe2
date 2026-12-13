@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::hashing::digest::file_digest;
-use crate::image_reader as old;
+use crate::image_reader::oracle as old;
 
 const K64: u64 = SHALLOW_PREFIX as u64;
 /// Per-format header budget: bytes the shallow stage may read beyond the
@@ -1056,4 +1056,51 @@ fn rasters_hash_decoded_pixels_like_before() {
     let p = write(dir.path(), "bad.gif", b"GIF89a\x01\x00\x01\x00garbage");
     assert_matches_oracle(&p);
     assert!(!shallow(&p).unwrap().decoded);
+}
+
+/// Corrupt and truncated containers: the extractors return (a record or an
+/// error) and never panic.
+#[test]
+fn corrupt_containers_never_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut riff = b"RIFF".to_vec();
+    riff.extend_from_slice(&u32::MAX.to_le_bytes());
+    riff.extend_from_slice(b"AVI LIST");
+    riff.extend_from_slice(&[0u8; 8]);
+    let mut mts = Vec::new();
+    for _ in 0..3 {
+        mts.push(0x47);
+        mts.extend(std::iter::repeat_n(0xAB, 187));
+    }
+    let mut png_no_idat = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    png_no_idat.extend_from_slice(&13u32.to_be_bytes());
+    png_no_idat.extend_from_slice(b"IHDR");
+    png_no_idat.extend_from_slice(&[0; 8]);
+    png_no_idat.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_no_idat.extend_from_slice(&0u32.to_be_bytes());
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty.jpg", Vec::new()),
+        ("truncated.jpg", vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+        ("zero-dims.png", png_no_idat),
+        (
+            "truncated.png",
+            vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0],
+        ),
+        ("truncated.heic", b"\0\0\0\x18ftypheic\0\0\0\0heic".to_vec()),
+        ("truncated.mov", b"\0\0\0\x08ftyp".to_vec()),
+        ("garbage.crw", b"II\x1A\0\0\0HEAPCCDR".to_vec()),
+        ("corrupt.avi", riff),
+        ("corrupt.mts", mts),
+        ("garbage.jpg", vec![0x13, 0x37, 0x00, 0xFF, 0x7F, 0x42]),
+    ];
+    for (name, bytes) in cases {
+        let path = dir.path().join(name);
+        fs::write(&path, &bytes).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let _ = shallow(&path);
+            let _ = full(&path);
+        });
+        assert!(result.is_ok(), "{name} panicked");
+    }
 }

@@ -14,6 +14,7 @@ pub struct ImageData {
     pub data: PixelData,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadLimit {
     All,

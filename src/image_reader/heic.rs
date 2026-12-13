@@ -1,7 +1,10 @@
 use std::path::Path;
 
+#[cfg(test)]
 use super::isobmff::extract_primary_image_data;
-use super::types::{ImageData, ImageReaderError, PixelData, ReadLimit};
+#[cfg(test)]
+use super::types::ReadLimit;
+use super::types::{ImageData, ImageReaderError, PixelData};
 
 pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
     let data = std::fs::read(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
@@ -18,6 +21,7 @@ pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
     })
 }
 
+#[cfg(test)]
 pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     let data = std::fs::read(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
     let image_data = extract_primary_image_data(&data)

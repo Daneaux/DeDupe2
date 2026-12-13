@@ -18,7 +18,9 @@
 //! re-read.
 
 pub mod digest;
-pub mod extract;
+// Private: only the service reads file content to identify it. Outside
+// `hashing` the compiler rejects any call to the extractors.
+mod extract;
 pub mod identity;
 pub mod legacy;
 pub mod moves;
@@ -26,4 +28,5 @@ pub mod service;
 pub mod store;
 
 pub use digest::Digest;
+pub use extract::{FullRecord, ShallowRecord, SHALLOW_PREFIX};
 pub use service::{HashService, Proof, ServiceError};

@@ -1,7 +1,11 @@
+//! The old image-data extraction and hash functions (test-only): the
+//! oracle for `crate::hashing::extract`, which must reproduce every value.
+
 use std::path::Path;
 
-use super::bytes::read_bytes;
 use super::types::{ImageReaderError, ReadLimit};
+use super::{contain_decoder_panics, detect_file_type, rescue_kind, FileType};
+use super::{heic, jpg, movie, png, raster, raw};
 
 /// Hash the whole file by streaming it into the hasher in fixed-size chunks.
 /// Identical to `seahash::hash(&fs::read(path)?)`, but never buffers the file
@@ -26,13 +30,8 @@ pub fn hash_all_bytes(path: &Path) -> Result<u64, ImageReaderError> {
     Ok(hasher.finish())
 }
 
-pub fn hash_first_n_bytes(path: &Path, n: usize) -> Result<u64, ImageReaderError> {
-    let bytes = read_bytes(path, ReadLimit::First(n))?;
-    Ok(seahash::hash(&bytes))
-}
-
 pub fn hash_image_data(path: &Path, limit: ReadLimit) -> Result<u64, ImageReaderError> {
-    let data = super::read_image_data(path, limit)?;
+    let data = read_image_data(path, limit)?;
     Ok(seahash::hash(&data))
 }
 
@@ -48,8 +47,8 @@ pub fn hash_image_data_n(path: &Path, n: usize) -> u64 {
 /// (metadata-stripped per format), the full raw decode, and the whole uncapped
 /// `mdat` payload for movies — streamed, never buffered whole.
 pub fn hash_image_data_all(path: &Path) -> Result<u64, ImageReaderError> {
-    match super::detect_file_type(path)? {
-        super::FileType::Movie => super::movie::hash_mdat(path),
+    match detect_file_type(path)? {
+        FileType::Movie => movie::hash_mdat(path),
         _ => hash_image_data(path, ReadLimit::All),
     }
 }
@@ -64,5 +63,40 @@ pub fn hash_image_data_status(path: &Path, n: usize) -> (u64, bool) {
     match decoded {
         Ok(Ok(hash)) => (hash, true),
         _ => (hash_all_bytes(path).unwrap_or(0), false),
+    }
+}
+
+pub(crate) fn read_image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
+    contain_decoder_panics(|| read_image_data_inner(path, limit))
+}
+
+fn read_image_data_inner(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
+    let primary = detect_file_type(path);
+    let primary_kind = primary.as_ref().ok().copied();
+    let first = match primary {
+        Ok(kind) => dispatch_image_data(path, kind, limit),
+        Err(e) => Err(e),
+    };
+    match first {
+        Ok(data) => Ok(data),
+        Err(first_err) => match rescue_kind(path, primary_kind) {
+            Some(kind) => dispatch_image_data(path, kind, limit).map_err(|_| first_err),
+            None => Err(first_err),
+        },
+    }
+}
+
+fn dispatch_image_data(
+    path: &Path,
+    kind: FileType,
+    limit: ReadLimit,
+) -> Result<Vec<u8>, ImageReaderError> {
+    match kind {
+        FileType::Jpg => jpg::image_data(path, limit),
+        FileType::Png => png::image_data(path, limit),
+        FileType::Raster => raster::image_data(path, limit),
+        FileType::Heic => heic::image_data(path, limit),
+        FileType::Movie => movie::image_data(path, limit),
+        FileType::Raw => raw::image_data(path, limit),
     }
 }

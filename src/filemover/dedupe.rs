@@ -6,9 +6,9 @@ use walkdir::WalkDir;
 use super::journal::{op_for, Journal};
 use super::naming::NameRegistry;
 use super::{DuplicateStrategy, FileMoverError, Operation};
-use crate::hashing::extract::ShallowRecord;
 use crate::hashing::moves::MoveOp;
 use crate::hashing::service::Full;
+use crate::hashing::ShallowRecord;
 use crate::hashing::{HashService, Proof};
 
 /// Move or copy every file under `src` to the same relative path under

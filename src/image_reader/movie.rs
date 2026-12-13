@@ -14,14 +14,18 @@
 
 use std::path::Path;
 
-use super::types::{ImageData, ImageReaderError, ReadLimit};
+#[cfg(test)]
+use super::types::ReadLimit;
+use super::types::{ImageData, ImageReaderError};
 
 /// Upper bound on how much `mdat` is buffered. Content hashing only needs the
 /// head of the stream, and this keeps a multi-GB movie from being read into
 /// memory when `ReadLimit::All` is requested.
+#[cfg(test)]
 const MAX_MOVIE_DATA: usize = 1024 * 1024;
 
 /// Concatenated `mdat` payload, in file order, capped at `cap` bytes.
+#[cfg(test)]
 fn extract_mdat(data: &[u8], cap: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -58,6 +62,7 @@ fn extract_mdat(data: &[u8], cap: usize) -> Option<Vec<u8>> {
 /// Stream the concatenated top-level `mdat` payload (in file order) into a
 /// hash without ever buffering it whole. Used by deep scans so that movies
 /// are compared on their full content, not a 1 MB head.
+#[cfg(test)]
 pub fn hash_mdat(path: &Path) -> Result<u64, ImageReaderError> {
     match container_kind(path) {
         Some(MovieContainer::RiffAvi) => return hash_riff_movi(path),
@@ -157,12 +162,14 @@ const M2TS_PACKET: usize = 192;
 
 /// Which container a movie file uses, decided by content so mislabeled
 /// extensions still decode through the right path.
+#[cfg(test)]
 enum MovieContainer {
     IsoBox,
     TransportStream,
     RiffAvi,
 }
 
+#[cfg(test)]
 fn container_kind(path: &Path) -> Option<MovieContainer> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = vec![0u8; M2TS_PACKET];
@@ -177,6 +184,7 @@ fn container_kind(path: &Path) -> Option<MovieContainer> {
     Some(MovieContainer::IsoBox)
 }
 
+#[cfg(test)]
 pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     match container_kind(path) {
         Some(MovieContainer::RiffAvi) => return riff_image_data(path, limit),
@@ -208,6 +216,7 @@ pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
 
 /// Bounded `movi` payload of an AVI for the fast (64kb head) hash: content
 /// bytes only, no `hdrl`/`INFO`/`IDIT` metadata and no `idx1` index.
+#[cfg(test)]
 fn riff_image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     let cap = match limit {
         ReadLimit::All => MAX_MOVIE_DATA,
@@ -228,6 +237,7 @@ fn riff_image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReader
 }
 
 /// Full (uncapped) `movi` payload hash, streamed.
+#[cfg(test)]
 fn hash_riff_movi(path: &Path) -> Result<u64, ImageReaderError> {
     use std::hash::Hasher;
 
@@ -250,6 +260,7 @@ fn hash_riff_movi(path: &Path) -> Result<u64, ImageReaderError> {
 /// payload to `sink` in file order (chunk headers excluded). The sink
 /// returns `false` to stop early. RIFF chunks are little-endian with
 /// even-byte padding.
+#[cfg(test)]
 fn walk_riff_movi(
     path: &Path,
     mut sink: impl FnMut(&[u8]) -> bool,
@@ -320,6 +331,7 @@ fn walk_riff_movi(
 
 /// Bounded payload of an MTS/M2TS stream for the fast (64kb head) hash: all
 /// bytes except the per-packet 4-byte arrival timestamps.
+#[cfg(test)]
 fn ts_image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     use std::io::{Read, Seek};
 
@@ -378,6 +390,7 @@ fn ts_image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderEr
 
 /// Full (uncapped) MTS/M2TS payload hash, streamed: per-packet arrival
 /// timestamps excluded, everything else hashed in file order.
+#[cfg(test)]
 fn hash_ts_payload(path: &Path) -> Result<u64, ImageReaderError> {
     use std::hash::Hasher;
     use std::io::{Read, Seek};
@@ -440,6 +453,7 @@ fn hash_ts_payload(path: &Path) -> Result<u64, ImageReaderError> {
 
 /// Read as much as fits into `buf`, returning the byte count (EOF is not an
 /// error here).
+#[cfg(test)]
 fn read_up_to(f: &mut std::fs::File, buf: &mut [u8]) -> usize {
     use std::io::Read;
     let mut total = 0;
@@ -453,11 +467,13 @@ fn read_up_to(f: &mut std::fs::File, buf: &mut [u8]) -> usize {
     total
 }
 
+#[cfg(test)]
 fn u32_at(data: &[u8], i: usize) -> Option<u32> {
     let b = data.get(i..i + 4)?;
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+#[cfg(test)]
 fn u64_at(data: &[u8], i: usize) -> Option<u64> {
     let b = data.get(i..i + 8)?;
     Some(u64::from_be_bytes([

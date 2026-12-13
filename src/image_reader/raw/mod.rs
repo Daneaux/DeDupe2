@@ -1,10 +1,16 @@
 use std::path::Path;
 
-use super::types::{ImageData, ImageReaderError, PixelData, ReadLimit};
+#[cfg(test)]
+use super::types::ReadLimit;
+use super::types::{ImageData, ImageReaderError, PixelData};
 
+#[cfg(test)]
 mod cr3;
+#[cfg(test)]
 mod crw;
+#[cfg(test)]
 mod raf;
+#[cfg(test)]
 mod tiff;
 
 fn load_raw(path: &Path) -> Result<rawler::RawImage, ImageReaderError> {
@@ -26,6 +32,7 @@ pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
     })
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 enum RawFormat {
     Tiff,
@@ -34,6 +41,7 @@ enum RawFormat {
     Crw,
 }
 
+#[cfg(test)]
 pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     let data = std::fs::read(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
 
@@ -52,6 +60,7 @@ pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderE
     })
 }
 
+#[cfg(test)]
 fn detect(data: &[u8]) -> Option<RawFormat> {
     if data.len() >= 16 && &data[0..16] == b"FUJIFILMCCD-RAW " {
         return Some(RawFormat::Raf);
@@ -68,6 +77,7 @@ fn detect(data: &[u8]) -> Option<RawFormat> {
     None
 }
 
+#[cfg(test)]
 fn is_tiff(data: &[u8]) -> bool {
     if data.len() < 4 {
         return false;

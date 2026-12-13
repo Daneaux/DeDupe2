@@ -1,7 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dedupe2::image_reader::{read_bytes, read_image, read_image_data, PixelData, ReadLimit};
+// Decoders and the old image-data extraction (the hashing oracle).
+
+use super::bytes::read_bytes;
+use super::oracle::read_image_data;
+use super::{read_image, PixelData, ReadLimit};
 
 fn heic_sample() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/TestImages/HEIC-exif-mod/heic1.HEIC")
@@ -268,7 +272,7 @@ fn hash_image_data_n_falls_back_to_raw_bytes_for_undecodable_files() {
         .unwrap();
     drop(f);
 
-    let hash = dedupe2::image_reader::hash_image_data_n(&path, 64 * 1024);
+    let hash = super::oracle::hash_image_data_n(&path, 64 * 1024);
     let bytes = fs::read(&path).unwrap();
     assert_eq!(hash, seahash::hash(&bytes));
 }
@@ -334,8 +338,8 @@ fn mp4_metadata_changes_do_not_change_hash() {
     fs::write(&a, synthesize_movie(&payload, 3_000_000_000)).unwrap();
     fs::write(&b, synthesize_movie(&payload, 3_744_878_400)).unwrap();
 
-    let ha = dedupe2::image_reader::hash_image_data_n(&a, 64 * 1024);
-    let hb = dedupe2::image_reader::hash_image_data_n(&b, 64 * 1024);
+    let ha = super::oracle::hash_image_data_n(&a, 64 * 1024);
+    let hb = super::oracle::hash_image_data_n(&b, 64 * 1024);
     assert_eq!(ha, hb);
 
     // ...and it is the mdat content, not the whole file.
@@ -386,8 +390,8 @@ fn mov_exif_data_different_but_movie_data_same() {
 
 #[test]
 fn mov_hashes_of_exif_modified_variants_match() {
-    let ha = dedupe2::image_reader::hash_image_data_n(&mov_sample(), 64 * 1024);
-    let hb = dedupe2::image_reader::hash_image_data_n(&mov_sample_mod_exif(), 64 * 1024);
+    let ha = super::oracle::hash_image_data_n(&mov_sample(), 64 * 1024);
+    let hb = super::oracle::hash_image_data_n(&mov_sample_mod_exif(), 64 * 1024);
     assert_eq!(ha, hb);
 }
 
@@ -403,7 +407,7 @@ fn png_image_data_is_decoded_and_metadata_free() {
 
     // The bytes are the IDAT stream (zlib-compressed picture data), not the
     // raw container bytes (which start with the PNG signature).
-    let (hash, decoded) = dedupe2::image_reader::hash_image_data_status(&path, 64 * 1024);
+    let (hash, decoded) = super::oracle::hash_image_data_status(&path, 64 * 1024);
     assert!(decoded);
     assert_eq!(hash, seahash::hash(&data));
 
@@ -484,13 +488,13 @@ fn m2ts_hash_ignores_arrival_timestamps() {
     fs::write(&a, synthesize_m2ts(&content, 0)).unwrap();
     fs::write(&b, synthesize_m2ts(&content, 999_999)).unwrap();
 
-    let (ha, oka) = dedupe2::image_reader::hash_image_data_status(&a, 64 * 1024);
-    let (hb, okb) = dedupe2::image_reader::hash_image_data_status(&b, 64 * 1024);
+    let (ha, oka) = super::oracle::hash_image_data_status(&a, 64 * 1024);
+    let (hb, okb) = super::oracle::hash_image_data_status(&b, 64 * 1024);
     assert!(oka && okb, "m2ts must decode ({oka}, {okb})");
     assert_eq!(ha, hb, "arrival timestamps are container bookkeeping");
 
-    let fa = dedupe2::image_reader::hash_image_data_all(&a).unwrap();
-    let fb = dedupe2::image_reader::hash_image_data_all(&b).unwrap();
+    let fa = super::oracle::hash_image_data_all(&a).unwrap();
+    let fb = super::oracle::hash_image_data_all(&b).unwrap();
     assert_eq!(fa, fb, "full payload hash must ignore timestamps too");
 }
 
@@ -513,8 +517,8 @@ fn m2ts_with_different_content_hashes_differ() {
     .unwrap();
 
     assert_ne!(
-        dedupe2::image_reader::hash_image_data_all(&a).unwrap(),
-        dedupe2::image_reader::hash_image_data_all(&b).unwrap()
+        super::oracle::hash_image_data_all(&a).unwrap(),
+        super::oracle::hash_image_data_all(&b).unwrap()
     );
 }
 
@@ -533,17 +537,11 @@ fn m2ts_payload_skips_packet_headers() {
 
 #[test]
 fn mts_is_a_supported_video_extension() {
-    assert!(dedupe2::image_reader::is_supported_image(Path::new(
-        "clip.mts"
-    )));
-    assert!(dedupe2::image_reader::is_supported_image(Path::new(
-        "clip.MTS"
-    )));
-    assert!(dedupe2::image_reader::is_supported_image(Path::new(
-        "clip.m2ts"
-    )));
-    assert!(dedupe2::image_reader::is_video(Path::new("clip.mts")));
-    assert!(!dedupe2::image_reader::is_video(Path::new("clip.jpg")));
+    assert!(super::is_supported_image(Path::new("clip.mts")));
+    assert!(super::is_supported_image(Path::new("clip.MTS")));
+    assert!(super::is_supported_image(Path::new("clip.m2ts")));
+    assert!(super::is_video(Path::new("clip.mts")));
+    assert!(!super::is_video(Path::new("clip.jpg")));
 }
 
 #[test]
@@ -552,7 +550,7 @@ fn non_mpegts_file_named_mts_is_unreadable_not_fatal() {
     let path = dir.path().join("fake.mts");
     fs::write(&path, b"definitely not a transport stream, just text").unwrap();
 
-    let (_, decoded) = dedupe2::image_reader::hash_image_data_status(&path, 64 * 1024);
+    let (_, decoded) = super::oracle::hash_image_data_status(&path, 64 * 1024);
     assert!(!decoded, "mislabeled file falls back to a raw-bytes hash");
 }
 
@@ -566,8 +564,8 @@ fn jpeg_content_named_mov_is_rescued_by_content_sniffing() {
     fs::write(&as_jpg, &jpeg).unwrap();
     fs::write(&as_mov, &jpeg).unwrap();
 
-    let (ha, ok_a) = dedupe2::image_reader::hash_image_data_status(&as_jpg, 64 * 1024);
-    let (hb, ok_b) = dedupe2::image_reader::hash_image_data_status(&as_mov, 64 * 1024);
+    let (ha, ok_a) = super::oracle::hash_image_data_status(&as_jpg, 64 * 1024);
+    let (hb, ok_b) = super::oracle::hash_image_data_status(&as_mov, 64 * 1024);
     assert!(ok_a && ok_b, "both must decode ({ok_a}, {ok_b})");
     assert_eq!(ha, hb, "a mislabeled copy must hash like its true format");
 }
@@ -584,8 +582,8 @@ fn png_content_named_jpg_is_rescued_by_content_sniffing() {
     fs::write(&as_png, &png).unwrap();
     fs::write(&as_jpg, &png).unwrap();
 
-    let (ha, ok_a) = dedupe2::image_reader::hash_image_data_status(&as_png, 64 * 1024);
-    let (hb, ok_b) = dedupe2::image_reader::hash_image_data_status(&as_jpg, 64 * 1024);
+    let (ha, ok_a) = super::oracle::hash_image_data_status(&as_png, 64 * 1024);
+    let (hb, ok_b) = super::oracle::hash_image_data_status(&as_jpg, 64 * 1024);
     assert!(ok_a && ok_b, "both must decode ({ok_a}, {ok_b})");
     assert_eq!(ha, hb);
 }
@@ -596,19 +594,16 @@ fn m2ts_content_named_mov_is_rescued_by_content_sniffing() {
     let path = dir.path().join("clip.mov");
     fs::write(&path, synthesize_m2ts(&movie_payload(20_000), 0)).unwrap();
 
-    let (_, decoded) = dedupe2::image_reader::hash_image_data_status(&path, 64 * 1024);
+    let (_, decoded) = super::oracle::hash_image_data_status(&path, 64 * 1024);
     assert!(
         decoded,
         "transport stream content is recognized regardless of name"
     );
 
-    let full = dedupe2::image_reader::hash_image_data_all(&path).unwrap();
+    let full = super::oracle::hash_image_data_all(&path).unwrap();
     let twin = dir.path().join("clip.mts");
     fs::write(&twin, synthesize_m2ts(&movie_payload(20_000), 0)).unwrap();
-    assert_eq!(
-        full,
-        dedupe2::image_reader::hash_image_data_all(&twin).unwrap()
-    );
+    assert_eq!(full, super::oracle::hash_image_data_all(&twin).unwrap());
 }
 
 #[test]
@@ -617,7 +612,7 @@ fn garbage_named_mov_stays_unreadable() {
     let path = dir.path().join("garbage.mov");
     fs::write(&path, b"not any known container format at all").unwrap();
 
-    let (_, decoded) = dedupe2::image_reader::hash_image_data_status(&path, 64 * 1024);
+    let (_, decoded) = super::oracle::hash_image_data_status(&path, 64 * 1024);
     assert!(!decoded);
 }
 
@@ -662,14 +657,14 @@ fn avi_hash_ignores_metadata_outside_movi() {
     fs::write(&a, synthesize_avi(&content, b"2006:07:15 10:49:34")).unwrap();
     fs::write(&b, synthesize_avi(&content, b"2011:11:11 11:11:11")).unwrap();
 
-    let (ha, oka) = dedupe2::image_reader::hash_image_data_status(&a, 64 * 1024);
-    let (hb, okb) = dedupe2::image_reader::hash_image_data_status(&b, 64 * 1024);
+    let (ha, oka) = super::oracle::hash_image_data_status(&a, 64 * 1024);
+    let (hb, okb) = super::oracle::hash_image_data_status(&b, 64 * 1024);
     assert!(oka && okb, "avi must decode ({oka}, {okb})");
     assert_eq!(ha, hb, "IDIT metadata must not affect the shallow hash");
 
     assert_eq!(
-        dedupe2::image_reader::hash_image_data_all(&a).unwrap(),
-        dedupe2::image_reader::hash_image_data_all(&b).unwrap(),
+        super::oracle::hash_image_data_all(&a).unwrap(),
+        super::oracle::hash_image_data_all(&b).unwrap(),
         "full movi payloads are equal"
     );
 }
@@ -693,8 +688,8 @@ fn avi_with_different_content_hashes_differ() {
     .unwrap();
 
     assert_ne!(
-        dedupe2::image_reader::hash_image_data_all(&a).unwrap(),
-        dedupe2::image_reader::hash_image_data_all(&b).unwrap()
+        super::oracle::hash_image_data_all(&a).unwrap(),
+        super::oracle::hash_image_data_all(&b).unwrap()
     );
 }
 
@@ -711,18 +706,58 @@ fn avi_payload_read_returns_movi_content() {
 
 #[test]
 fn avi_extension_is_supported_and_content_sniffed() {
-    assert!(dedupe2::image_reader::is_supported_image(Path::new(
-        "clip.avi"
-    )));
-    assert!(dedupe2::image_reader::is_supported_image(Path::new(
-        "clip.AVI"
-    )));
-    assert!(dedupe2::image_reader::is_video(Path::new("clip.avi")));
+    assert!(super::is_supported_image(Path::new("clip.avi")));
+    assert!(super::is_supported_image(Path::new("clip.AVI")));
+    assert!(super::is_video(Path::new("clip.avi")));
 
     // Mislabeled: AVI content under a .mov name must also decode.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("clip.mov");
     fs::write(&path, synthesize_avi(&movie_payload(8_000), b"x")).unwrap();
-    let (_, decoded) = dedupe2::image_reader::hash_image_data_status(&path, 64 * 1024);
+    let (_, decoded) = super::oracle::hash_image_data_status(&path, 64 * 1024);
     assert!(decoded);
+}
+
+// ---- the old streaming whole-file hash ----------------------------------
+
+mod streaming_hash {
+    use super::super::oracle::hash_all_bytes;
+
+    fn check(len: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let mut bytes = Vec::with_capacity(len);
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            bytes.push((x >> 56) as u8);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            hash_all_bytes(&path).unwrap(),
+            seahash::hash(&bytes),
+            "streaming hash diverged at len {len}"
+        );
+    }
+
+    #[test]
+    fn streaming_hash_matches_one_shot_hash() {
+        for len in [
+            0,
+            1,
+            7,
+            8,
+            9,
+            15,
+            65535,
+            65536,
+            65537,
+            1 << 18,
+            (1 << 20) + 3,
+        ] {
+            check(len);
+        }
+    }
 }

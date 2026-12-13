@@ -4,8 +4,11 @@
 
 use std::path::Path;
 
-use super::types::{ImageData, ImageReaderError, PixelData, ReadLimit};
+#[cfg(test)]
+use super::types::ReadLimit;
+use super::types::{ImageData, ImageReaderError, PixelData};
 
+#[cfg(test)]
 pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     let pixels = decoded_rgba(path)?;
     Ok(match limit {
@@ -27,6 +30,7 @@ pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
     })
 }
 
+#[cfg(test)]
 fn decoded_rgba(path: &Path) -> Result<Vec<u8>, ImageReaderError> {
     let img = image::open(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
     Ok(img.to_rgba8().into_raw())

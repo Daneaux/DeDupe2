@@ -21,7 +21,7 @@ pub struct ScannedFile {
     pub size: u64,
     pub modified: Option<SystemTime>,
     /// The shallow hash: the first 64 KB of encoded image data (see
-    /// [`crate::hashing::extract::ShallowRecord`]).
+    /// [`crate::hashing::ShallowRecord`]).
     pub hash: u64,
     /// Whether the format was recognized and `hash` covers image data. An
     /// unrecognized file hashes its raw bytes; an unreadable one has no

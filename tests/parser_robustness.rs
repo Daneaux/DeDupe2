@@ -3,9 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use dedupe2::image_reader::{
-    hash_image_data_n, read_image, read_image_data, thumbnail_jpeg, ReadLimit,
-};
+use dedupe2::hashing::{HashService, ServiceError};
+use dedupe2::image_reader::{read_image, thumbnail_jpeg};
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
@@ -58,10 +57,11 @@ fn corrupt_containers_never_panic_and_never_produce_previews() {
         let path = write(dir.path(), name, &bytes);
         let probe = path.clone();
         let result = std::panic::catch_unwind(move || {
-            let _ = hash_image_data_n(&probe, 64 * 1024);
+            let hashing = HashService::in_memory().unwrap();
+            let _ = hashing.shallow(&probe);
+            let _ = hashing.full(&probe);
+            let _ = hashing.decoded(&probe);
             let _ = read_image(&probe);
-            let _ = read_image_data(&probe, ReadLimit::All);
-            let _ = read_image_data(&probe, ReadLimit::First(64));
         });
         assert!(result.is_ok(), "{name} panicked while hashing/reading");
         assert!(
@@ -76,10 +76,15 @@ fn missing_files_are_handled_without_panicking() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("nope.jpg");
 
-    assert!(read_image_data(&missing, ReadLimit::All).is_err());
+    assert!(read_image(&missing).is_err());
     assert!(thumbnail_jpeg(&missing).is_none());
-    // Raw-bytes fallback is deterministic for unreadable paths.
-    assert_eq!(hash_image_data_n(&missing, 64 * 1024), 0);
+    // A missing file is an I/O error, never a hash.
+    let hashing = HashService::in_memory().unwrap();
+    assert!(matches!(
+        hashing.shallow(&missing),
+        Err(ServiceError::Io(_))
+    ));
+    assert!(matches!(hashing.full(&missing), Err(ServiceError::Io(_))));
 }
 
 #[test]
@@ -106,7 +111,9 @@ fn truncated_real_photo_is_unreadable_not_fatal() {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "cut.jpg", &bytes[..16]);
 
-    assert!(read_image_data(&path, ReadLimit::All).is_err());
+    assert!(read_image(&path).is_err());
     assert!(thumbnail_jpeg(&path).is_none());
-    let _ = hash_image_data_n(&path, 64 * 1024);
+    // Unrecognizable, but readable: hashed by its raw bytes, not decoded.
+    let shallow = HashService::in_memory().unwrap().shallow(&path).unwrap();
+    assert!(!shallow.record.decoded);
 }

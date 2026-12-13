@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::hashing::extract::ShallowRecord;
 use crate::hashing::service::Full;
+use crate::hashing::ShallowRecord;
 use crate::hashing::{HashService, Proof};
 use crate::image_reader::{
     collect_image_files, distance, lossy_kind, Phash, DHASH_SIMILAR_MAX_DISTANCE,

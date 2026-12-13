@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use super::types::{ImageData, ImageReaderError, PixelData, ReadLimit};
+#[cfg(test)]
+use super::types::ReadLimit;
+use super::types::{ImageData, ImageReaderError, PixelData};
 
 pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
     let img = image::open(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
@@ -15,6 +17,7 @@ pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
     })
 }
 
+#[cfg(test)]
 pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     let data = std::fs::read(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
     let stripped = strip_metadata(&data)?;
@@ -25,6 +28,7 @@ pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderE
     })
 }
 
+#[cfg(test)]
 fn strip_metadata(data: &[u8]) -> Result<Vec<u8>, ImageReaderError> {
     if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 {
         return Err(ImageReaderError::new("not a JPEG file"));

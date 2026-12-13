@@ -3,10 +3,14 @@
 
 use std::path::Path;
 
-use super::types::{ImageReaderError, ReadLimit};
+use super::types::ImageReaderError;
+#[cfg(test)]
+use super::types::ReadLimit;
 
+#[cfg(test)]
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
+#[cfg(test)]
 pub fn image_data(path: &Path, limit: ReadLimit) -> Result<Vec<u8>, ImageReaderError> {
     let data = std::fs::read(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
     let idat = extract_idat(&data)
@@ -23,6 +27,7 @@ pub fn decode(path: &Path) -> Result<super::types::ImageData, ImageReaderError> 
     super::raster::decode(path)
 }
 
+#[cfg(test)]
 fn extract_idat(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 8 || data[..8] != PNG_SIGNATURE {
         return None;

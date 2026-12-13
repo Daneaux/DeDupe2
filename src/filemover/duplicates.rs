@@ -14,8 +14,8 @@ use rayon::prelude::*;
 
 use super::naming::name_len;
 use super::Progress;
-use crate::hashing::extract::ShallowRecord;
 use crate::hashing::service::Full;
+use crate::hashing::ShallowRecord;
 use crate::hashing::{HashService, Proof};
 
 /// Partition `paths` (by index) into groups of files with identical content.

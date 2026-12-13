@@ -58,13 +58,15 @@ impl fmt::Display for Digest {
     }
 }
 
-/// Stream a whole file through BLAKE3 without buffering it.
-pub fn file_digest(path: &Path) -> io::Result<Digest> {
+/// Stream a whole file through BLAKE3 without buffering it. Crate-private:
+/// besides the hashing service, only `filemover::safe_fs` uses it, to
+/// verify a copy against its source's digest.
+pub(crate) fn file_digest(path: &Path) -> io::Result<Digest> {
     reader_digest(std::fs::File::open(path)?)
 }
 
 /// Stream any reader through BLAKE3.
-pub fn reader_digest(mut reader: impl Read) -> io::Result<Digest> {
+pub(crate) fn reader_digest(mut reader: impl Read) -> io::Result<Digest> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
