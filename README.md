@@ -134,20 +134,20 @@ id (`volume-id`) and the results (`hashes.sqlite`).
 
 1. **Find the CPU**: DSM → Info Center, or `uname -m` over SSH. Most "plus"
    models are `x86_64`; many value models are `aarch64`.
-2. **Build a static binary on the Mac** (needs
-   [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and the
-   Rust target):
+2. **Build a static binary on the Mac** (needs only Docker):
    ```bash
-   cargo zigbuild --release --target x86_64-unknown-linux-musl --bin dedupe2-hasher
-   # ARM models:
-   cargo zigbuild --release --target aarch64-unknown-linux-musl --bin dedupe2-hasher
+   scripts/build-nas.sh            # x86_64
+   scripts/build-nas.sh aarch64    # ARM models
    ```
-   The binary is `target/<target>/release/dedupe2-hasher`. It's static, so
-   nothing needs installing on DSM.
+   The binary is `target/linux-<arch>/dedupe2-hasher`. It is fully static,
+   so nothing needs installing on DSM; it is tested on Debian (glibc), the
+   same kind of system DSM is. The first build takes about 10 minutes on an
+   Apple Silicon Mac (the x86_64 build runs under emulation); later builds
+   reuse cached crates.
 3. **Enable SSH**: DSM → Control Panel → Terminal & SNMP → Enable SSH
    service. Copy the binary to a folder outside the photo share, for
-   example `scp target/x86_64-unknown-linux-musl/release/dedupe2-hasher
-   you@nas:~/bin/` (`/volume1/homes/you/bin/`), then
+   example `scp target/linux-x86_64/dedupe2-hasher you@nas:~/bin/`
+   (`/volume1/homes/you/bin/`), then
    `chmod +x ~/bin/dedupe2-hasher`.
 4. **First run**, at low priority so the NAS stays responsive. `--init`
    creates the share id the first time (later runs don't need it):

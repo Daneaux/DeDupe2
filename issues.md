@@ -302,8 +302,12 @@ Simplifications decided while planning:
 
 ## 3. WP2 — Hash the Synology share on the Synology
 
-**Status:** implemented and tested on macOS (2026-12-12); still to verify on
-the real NAS (below). Depends on issue 2 (the hashing service, the SQLite
+**Status:** implemented and tested on macOS (532 tests) and on Linux (528
+tests, in Docker, 2026-12-13). The static x86_64 binary is built with
+`scripts/build-nas.sh`. It was run on Debian (glibc) against a sample share:
+it refuses without `--init`; it skips `@eaDir` and `#recycle`; a rerun reads
+nothing; it leaves a single-file database. Still to verify on the real NAS
+(below). Depends on issue 2 (the hashing service, the SQLite
 store and the shared volume identity).
 
 Done:
