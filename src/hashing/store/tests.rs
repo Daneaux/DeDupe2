@@ -1875,3 +1875,313 @@ fn last_copy_rule_counts_same_picture_copies() {
     located(&s, "unrelated.jpg", &full(b"different"));
     assert!(delete_refusal(&s, dup.id).contains("last present copy"));
 }
+
+// ---- share databases (WP2) -------------------------------------------------
+
+#[test]
+fn version_1_databases_migrate_to_2_keeping_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(schema::V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO locations (volume, rel_path, size, mtime_ns, dev, state) \
+             VALUES ('vol:test', 'a.jpg', 1, 2, 3, 'present')",
+            [],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert!(s.location(&fref("a.jpg")).unwrap().is_some());
+    assert_eq!(s.meta("k").unwrap(), None);
+    s.set_meta("k", "v1").unwrap();
+    s.set_meta("k", "v2").unwrap();
+    assert_eq!(s.meta("k").unwrap().as_deref(), Some("v2"));
+}
+
+#[test]
+fn finish_as_single_file_removes_wal_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hashes.sqlite");
+    let s = Store::open(&path).unwrap();
+    hashed(&s, "a.jpg", b"a");
+    let wal = dir.path().join("hashes.sqlite-wal");
+    assert!(wal.exists(), "WAL mode while working");
+    s.finish_as_single_file().unwrap();
+    assert!(!wal.exists());
+    assert!(!dir.path().join("hashes.sqlite-shm").exists());
+    // Still usable, and readable on its own after closing.
+    hashed(&s, "b.jpg", b"b");
+    drop(s);
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, vec!["hashes.sqlite"]);
+    assert_eq!(Store::open(&path).unwrap().counts().unwrap().locations, 2);
+}
+
+fn share_vol() -> VolumeId {
+    VolumeId::new("share:123e4567-e89b-42d3-a456-426614174000")
+}
+
+fn sref(path: &str) -> FileRef {
+    FileRef {
+        volume: share_vol(),
+        rel_path: path.to_owned(),
+    }
+}
+
+fn entry(path: &str, bytes: &[u8]) -> ShareEntry {
+    let rec = full(bytes);
+    ShareEntry {
+        file: sref(path),
+        stat: stat(rec.size, 100),
+        shallow: Some(rec.shallow),
+        unreadable: None,
+        capture_date: Some(Some("2020:01:02 03:04:05".into())),
+        full: Some(rec),
+    }
+}
+
+#[test]
+fn share_import_inserts_new_files_with_everything() {
+    let s = store();
+    let stats = s
+        .import_share(vec![entry("2020/a.jpg", b"a"), entry("2020/b.jpg", b"b")])
+        .unwrap();
+    assert_eq!(stats.imported, 2);
+    let row = s.location(&sref("2020/a.jpg")).unwrap().unwrap();
+    assert_eq!(row.stat, stat(1, 100), "the Mac's stat is stored");
+    assert_eq!(row.state, LocationState::Present);
+    assert_eq!(row.shallow, Some(full(b"a").shallow));
+    assert_eq!(row.capture_date, Some(Some("2020:01:02 03:04:05".into())));
+    let content = s.content(row.content.unwrap()).unwrap().unwrap();
+    assert_eq!(content.bytes, Some(Digest::of(b"a")));
+    assert_eq!(content.bytes_sea, h64(b"a"));
+    // Importing again changes nothing.
+    let again = s.import_share(vec![entry("2020/a.jpg", b"a")]).unwrap();
+    assert_eq!(
+        again,
+        ShareImportStats {
+            kept: 1,
+            ..Default::default()
+        }
+    );
+    // A copy elsewhere shares the content row.
+    s.import_share(vec![entry("copy/a.jpg", b"a")]).unwrap();
+    assert_eq!(
+        s.location(&sref("copy/a.jpg")).unwrap().unwrap().content,
+        row.content
+    );
+}
+
+#[test]
+fn share_import_fills_gaps_but_never_overwrites_mac_results() {
+    let s = store();
+    // The Mac has only the shallow record and no date.
+    let mine = s.observe(&sref("a.jpg"), &stat(1, 100)).unwrap();
+    s.set_shallow(mine.id, &full(b"a").shallow).unwrap();
+    let stats = s.import_share(vec![entry("a.jpg", b"a")]).unwrap();
+    assert_eq!(stats.filled, 1);
+    let row = s.location_by_id(mine.id).unwrap().unwrap();
+    assert!(row.content.is_some());
+    assert!(row.capture_date.is_some());
+
+    // The Mac's own date ("no date" counts) is kept.
+    let dated = s.observe(&sref("d.jpg"), &stat(1, 100)).unwrap();
+    s.set_capture_date(dated.id, None).unwrap();
+    s.import_share(vec![entry("d.jpg", b"d")]).unwrap();
+    let row = s.location_by_id(dated.id).unwrap().unwrap();
+    assert_eq!(row.capture_date, Some(None));
+    assert!(row.content.is_some(), "but the missing content is filled");
+
+    // A shallow hash that disagrees: the whole entry is refused.
+    let other = s.observe(&sref("x.jpg"), &stat(1, 100)).unwrap();
+    s.set_shallow(other.id, &shallow(b"something else"))
+        .unwrap();
+    let stats = s.import_share(vec![entry("x.jpg", b"x")]).unwrap();
+    assert_eq!(stats.conflicts, 1);
+    let row = s.location_by_id(other.id).unwrap().unwrap();
+    assert_eq!(row.shallow, Some(shallow(b"something else")));
+    assert_eq!(row.content, None);
+
+    // A row the Mac found unreadable is left alone.
+    let locked = s.observe(&sref("l.jpg"), &stat(1, 100)).unwrap();
+    s.set_unreadable(locked.id, "permission denied").unwrap();
+    let stats = s.import_share(vec![entry("l.jpg", b"l")]).unwrap();
+    assert_eq!(stats.kept, 1);
+    assert_eq!(s.location_by_id(locked.id).unwrap().unwrap().content, None);
+}
+
+#[test]
+fn share_import_replaces_outdated_mac_rows() {
+    let s = store();
+    let old = s.observe(&sref("a.jpg"), &stat(9, 50)).unwrap();
+    s.set_full(old.id, &full(b"old bytes")).unwrap();
+    let stats = s.import_share(vec![entry("a.jpg", b"a")]).unwrap();
+    assert_eq!(stats.replaced, 1);
+    let row = s.location_by_id(old.id).unwrap().unwrap();
+    assert_eq!(row.id, old.id, "same location row");
+    assert_eq!(row.stat, stat(1, 100));
+    let content = s.content(row.content.unwrap()).unwrap().unwrap();
+    assert_eq!(content.bytes, Some(Digest::of(b"a")));
+}
+
+#[test]
+fn share_import_never_touches_purgatory_or_contradicting_contents() {
+    let s = store();
+    let (_, dup) = purged_pair(&s);
+    let dup = s.location_by_id(dup).unwrap().unwrap();
+    let mut e = entry("x", b"zz");
+    e.file = dup.file.clone();
+    e.stat = dup.stat;
+    let stats = s.import_share(vec![e]).unwrap();
+    assert_eq!(stats.kept, 1);
+    assert_eq!(s.location_by_id(dup.id).unwrap().unwrap(), dup);
+
+    // Same BLAKE3, different seahash: contradicts the stored content row.
+    hashed(&s, "known.jpg", b"k");
+    let mut bad = entry("new.jpg", b"k");
+    bad.full.as_mut().unwrap().bytes_sea ^= 1;
+    let stats = s.import_share(vec![bad]).unwrap();
+    assert_eq!(stats.conflicts, 1);
+    assert!(s.location(&sref("new.jpg")).unwrap().is_none());
+}
+
+#[test]
+fn share_import_without_full_or_with_unreadable() {
+    let s = store();
+    let mut shallow_only = entry("s.jpg", b"s");
+    shallow_only.full = None;
+    shallow_only.capture_date = None;
+    let mut unreadable = entry("u.jpg", b"u");
+    unreadable.full = None;
+    unreadable.shallow = None;
+    unreadable.unreadable = Some("I/O error".into());
+    s.import_share(vec![shallow_only, unreadable]).unwrap();
+    let row = s.location(&sref("s.jpg")).unwrap().unwrap();
+    assert!(row.shallow.is_some() && row.content.is_none());
+    assert_eq!(row.capture_date, None, "not extracted yet");
+    let row = s.location(&sref("u.jpg")).unwrap().unwrap();
+    assert_eq!(row.unreadable.as_deref(), Some("I/O error"));
+}
+
+#[test]
+fn share_import_stamps_cover_subfolders_and_reset_on_change() {
+    let s = store();
+    let v = share_vol();
+    let stamp = ShareStamp {
+        size: 4096,
+        mtime_ns: Some(7),
+    };
+    assert!(!s.share_import_done(&v, "", stamp).unwrap());
+    s.mark_share_imported(&v, "2020", stamp).unwrap();
+    assert!(s.share_import_done(&v, "2020", stamp).unwrap());
+    assert!(s.share_import_done(&v, "2020/Trip", stamp).unwrap());
+    assert!(!s.share_import_done(&v, "20201", stamp).unwrap());
+    assert!(!s.share_import_done(&v, "", stamp).unwrap());
+    assert!(!s
+        .share_import_done(&VolumeId::new("share:other"), "2020", stamp)
+        .unwrap());
+    s.mark_share_imported(&v, "", stamp).unwrap();
+    assert!(s.share_import_done(&v, "2021", stamp).unwrap());
+    // A changed database is imported again, everywhere.
+    let newer = ShareStamp {
+        size: 4096,
+        mtime_ns: Some(8),
+    };
+    assert!(!s.share_import_done(&v, "2020", newer).unwrap());
+    s.mark_share_imported(&v, "2021", newer).unwrap();
+    assert!(
+        !s.share_import_done(&v, "2020", stamp).unwrap(),
+        "old stamps dropped"
+    );
+    assert!(s.share_import_done(&v, "2021", newer).unwrap());
+    // Unknown mtimes compare equal to unknown.
+    let unknown = ShareStamp {
+        size: 1,
+        mtime_ns: None,
+    };
+    s.mark_share_imported(&v, "", unknown).unwrap();
+    assert!(s.share_import_done(&v, "x", unknown).unwrap());
+}
+
+#[test]
+fn read_share_db_reads_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hashes.sqlite");
+    {
+        let s = Store::open(&path).unwrap();
+        s.set_meta(META_SHARE_ID, share_vol().as_str()).unwrap();
+        s.import_share(vec![entry("2020/a.jpg", b"a"), entry("2021/b.jpg", b"b")])
+            .unwrap();
+        // Only present rows are offered.
+        let gone = s.observe(&sref("2020/g.jpg"), &stat(1, 1)).unwrap();
+        s.mark_gone(gone.id).unwrap();
+        s.finish_as_single_file().unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let db = read_share_db(&path, "").unwrap();
+    assert_eq!(db.share_id, share_vol());
+    let paths: Vec<_> = db.rows.iter().map(|r| r.rel_path.as_str()).collect();
+    assert_eq!(paths, vec!["2020/a.jpg", "2021/b.jpg"]);
+    assert_eq!(db.rows[0].full, Some(full(b"a")));
+    assert_eq!(db.rows[0].mtime_ns, Some(100));
+    let only = read_share_db(&path, "2021").unwrap();
+    assert_eq!(only.rows.len(), 1);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "byte-for-byte unchanged"
+    );
+    let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(names.len(), 1, "no -wal, -shm or -journal created");
+
+    // Odd characters in the path survive the URI encoding.
+    let odd = dir.path().join("a b%c#d?e");
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::copy(&path, odd.join("hashes.sqlite")).unwrap();
+    assert_eq!(
+        read_share_db(&odd.join("hashes.sqlite"), "")
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn read_share_db_refuses_non_share_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    // No share id recorded (a Mac database).
+    let mac = dir.path().join("mac.sqlite");
+    drop(Store::open(&mac).unwrap());
+    assert!(refused_msg(read_share_db(&mac, "")).contains("no share id"));
+    // Garbage, empty and missing files.
+    let junk = dir.path().join("junk.sqlite");
+    std::fs::write(
+        &junk,
+        b"this is not a database at all, not even close......",
+    )
+    .unwrap();
+    assert!(read_share_db(&junk, "").is_err());
+    let empty = dir.path().join("empty.sqlite");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(read_share_db(&empty, "").is_err());
+    assert!(read_share_db(&dir.path().join("missing.sqlite"), "").is_err());
+    assert!(!dir.path().join("missing.sqlite").exists(), "never created");
+    // A newer schema.
+    let newer = dir.path().join("newer.sqlite");
+    {
+        let s = Store::open(&newer).unwrap();
+        s.set_meta(META_SHARE_ID, share_vol().as_str()).unwrap();
+        s.finish_as_single_file().unwrap();
+        s.lock()
+            .pragma_update(None, "user_version", schema::VERSION + 1)
+            .unwrap();
+    }
+    assert!(refused_msg(read_share_db(&newer, "")).contains("schema version"));
+}

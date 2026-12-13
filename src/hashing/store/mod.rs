@@ -6,8 +6,13 @@
 //! stored bit-for-bit as SQLite's signed 64-bit integers.
 
 mod schema;
+mod share;
 #[cfg(test)]
 mod tests;
+
+pub use share::{
+    read_share_db, ShareDb, ShareEntry, ShareImportStats, ShareRow, ShareStamp, META_SHARE_ID,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -1564,7 +1569,7 @@ impl Store {
             tx.execute_batch(
                 "DELETE FROM events; UPDATE locations SET keeper_id = NULL; \
                  DELETE FROM locations; DELETE FROM contents; DELETE FROM roots; \
-                 DELETE FROM legacy_imports;",
+                 DELETE FROM legacy_imports; DELETE FROM share_imports;",
             )?;
             Ok(())
         })

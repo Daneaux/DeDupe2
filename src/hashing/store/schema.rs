@@ -5,10 +5,30 @@ use rusqlite::Connection;
 use super::{Result, StoreError};
 
 /// The schema version this code writes.
-pub(super) const VERSION: i64 = 1;
+pub(super) const VERSION: i64 = 2;
+
+/// Version 2: `meta` (key/value facts about the database itself, e.g. the
+/// share id of a database the Synology hasher wrote) and `share_imports`
+/// (which share databases the Mac has imported, by size and mtime).
+const V2: &str = "
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE share_imports (
+    volume      TEXT NOT NULL,
+    -- The folder imported ('' = the whole share).
+    prefix      TEXT NOT NULL,
+    db_size     INTEGER NOT NULL,
+    db_mtime_ns INTEGER NULL,
+    at          INTEGER NOT NULL,
+    PRIMARY KEY (volume, prefix)
+);
+";
 
 /// Version 1: contents, locations, roots, events, legacy_imports.
-const V1: &str = "
+pub(super) const V1: &str = "
 CREATE TABLE contents (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     size         INTEGER NOT NULL,
@@ -110,7 +130,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current < 1 {
         tx.execute_batch(V1)?;
     }
-    // Later versions: `if current < 2 { ... }` here.
+    if current < 2 {
+        tx.execute_batch(V2)?;
+    }
+    // Later versions: `if current < 3 { ... }` here.
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     Ok(())
