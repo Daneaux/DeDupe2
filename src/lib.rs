@@ -1,5 +1,6 @@
 pub mod exif;
 pub mod filemover;
+pub mod hasher;
 pub mod hashing;
 pub mod image_reader;
 pub mod scanner;

@@ -2,6 +2,8 @@
 name = "dedupe2"
 version = "0.1.0"
 edition = "2021"
+# Two binaries: the web app (default) and the Synology hasher.
+default-run = "webService"
 
 [dependencies]
 axum = "0.7"
