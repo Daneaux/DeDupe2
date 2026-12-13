@@ -20,6 +20,9 @@
 pub mod digest;
 pub mod extract;
 pub mod identity;
+pub mod legacy;
+pub mod service;
 pub mod store;
 
 pub use digest::Digest;
+pub use service::{HashService, Proof, ServiceError};
