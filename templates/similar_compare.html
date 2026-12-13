@@ -97,7 +97,7 @@
     <span class="hint">
       Tick rows, choose an action per row, then apply. 1 &middot; keep both (B is renamed in and moved to its EXIF
       destination under A); 2 &middot; keep neither (both copies move to purgatory); 3 &middot; take bigger (suggested).
-      Every move is copy &rarr; byte-verify &rarr; remove; failures leave both copies.
+      Every move is a rename on the same drive, or copy &rarr; verify &rarr; remove across drives; failures leave both copies.
     </span>
     <div class="modal-actions">
       <button type="submit" class="btn btn-small btn-primary">Apply selected decisions</button>
@@ -127,7 +127,7 @@
       <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
       <span class="hint">
         Step 2 — for matches where B holds the bigger file: A's worse copy is moved to purgatory first
-        (copy &rarr; byte-verify &rarr; remove), then B's better copy takes its place in A, also verified.
+        (a rename, or copy &rarr; verify &rarr; remove across drives), then B's better copy takes its place in A, also verified.
         If either half fails, both copies stay where they are.
       </span>
     </label>

@@ -44,7 +44,7 @@
       <label class="field">
         <span>Purgatory folder</span>
         <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-        <span class="hint">Moves every confirmed duplicate out of the candidate tree, keeping its folder layout. Each file is re-checked against its A copy just before it moves; anything no longer identical stays put. Copy &rarr; byte-verify &rarr; remove; collisions renamed; empty folders pruned.</span>
+        <span class="hint">Moves every confirmed duplicate out of the candidate tree, keeping its folder layout. Each file is re-checked against its A copy just before it moves; anything no longer identical stays put. Same drive: renamed in place; another drive: copy &rarr; verify &rarr; remove; collisions renamed; empty folders pruned.</span>
       </label>
       <div class="modal-actions">
         <button type="submit" class="btn btn-small btn-secondary" {% if kept == 0 || b_root == "" %}disabled{% endif %}>Move confirmed duplicates to purgatory</button>

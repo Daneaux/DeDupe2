@@ -33,7 +33,7 @@
       <span class="hint">The new folder comes from each file's true EXIF date, keeping the description of the folder it currently sits in. Safety: each file is copied, byte-verified, and only then removed from its old folder. Name collisions are renamed, never overwritten.</span>
     </label>
     <div class="modal-actions">
-      <button type="submit" class="btn btn-primary" {% if mismatch_count == 0 %}disabled{% endif %}><span id="rehome-label">Re-home</span> <span id="rehome-count">{{ mismatch_count }}</span> mismatches (copy → verify → remove)</button>
+      <button type="submit" class="btn btn-primary" {% if mismatch_count == 0 %}disabled{% endif %}><span id="rehome-label">Re-home</span> <span id="rehome-count">{{ mismatch_count }}</span> mismatches (rename, or copy → verify → remove across drives)</button>
     </div>
   </form>
 

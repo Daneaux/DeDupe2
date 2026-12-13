@@ -2,7 +2,7 @@
   <div class="panel-toolbar">
     <div class="toolbar-title">
       <h2>{{ operation }} Complete</h2>
-      <span class="subtitle">&rarr; {{ destination }} · copy &rarr; byte-verify{% if operation == "Move" %} &rarr; remove{% endif %}; collisions renamed, never overwritten.</span>
+      <span class="subtitle">&rarr; {{ destination }} · {% if operation == "Move" %}renamed in place on the same drive, otherwise copy &rarr; verify &rarr; remove{% else %}copy &rarr; verify{% endif %}; collisions renamed, never overwritten.</span>
     </div>
   </div>
 

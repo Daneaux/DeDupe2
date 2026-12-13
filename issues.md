@@ -93,7 +93,21 @@ Only the file's immediate parent folder is checked:
 
 ## 2. WP1 — One hashing service: every file hashed at most once, ever
 
-**Status:** open. Prerequisite for issue 3.
+**Status:** done (2026-12-13). Verified against the real app with a copy of
+the real cache: 429,976 entries imported in about 4 s; a second start imports
+nothing; compare → deep scan → purge proves and moves a byte copy and a
+metadata-only variant (journaled `done` Purge events naming the keeper); a
+second compare reads nothing (2 reused / 0 computed). Remaining follow-ups:
+
+- No UI yet for deleting from purgatory (`delete_from_purgatory` exists and
+  is tested) or for move events left pending after a crash that recovery
+  couldn't settle.
+- The database is about 7x the old snapshot (256 MB for 430,000 files),
+  mostly full paths and indexes; storing folders once would shrink it.
+- File names that aren't valid UTF-8 can't be named, so they show as
+  unreadable in scans.
+- The old cache sometimes stored folder-name dates; the import carries them
+  in as embedded capture dates.
 
 ### Goal
 

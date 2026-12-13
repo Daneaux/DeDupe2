@@ -87,7 +87,7 @@
     <label class="field">
       <span>Purgatory folder</span>
       <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-      <span class="hint">Moves the smaller copies out of the tree, keeping their folder layout — copy &rarr; byte-verify &rarr; remove; collisions renamed; empty folders pruned. The keeper stays.</span>
+      <span class="hint">Moves the smaller copies out of the tree, keeping their folder layout — renamed on the same drive, otherwise copy &rarr; verify &rarr; remove; collisions renamed; empty folders pruned. The keeper stays.</span>
     </label>
     <div class="modal-actions">
       <button type="submit" class="btn btn-small btn-secondary" {% if removable_count == 0 %}disabled{% endif %}>Move {{ removable_count }} candidates to purgatory</button>
