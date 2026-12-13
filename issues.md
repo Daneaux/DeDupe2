@@ -184,6 +184,66 @@ questions; none hashes a file itself. Per file:
   nothing to verify. Cross-volume moves keep copy -> verify -> remove, and
   the verify hashes only the new copy against the stored hash.
 
+### Database model (added 2026-12-12)
+
+Facts about bytes are kept separate from where files are, and every action
+is logged.
+
+- **`contents`:** one row per distinct file content, keyed by the whole-file
+  BLAKE3 digest. Holds size, image-data digest, embedded capture date, and
+  decoded data (pixel key, pHash, dHash, chroma). A move never touches it,
+  and copies share it.
+- **`locations`:** one row per file instance. Holds:
+  - a stable `id`;
+  - `(volume_id, rel_path)` and the last `stat` (size, mtime, file id);
+  - its 64 KB result, or why it is unreadable;
+  - `content_id` once the full stage has run;
+  - `state`: present, purgatory, gone or deleted;
+  - for purgatory rows, `keeper_location_id`.
+
+  A move updates the row's path; a copy adds a row with the same content.
+- **`roots`:** folders marked `authority` (the library) or `candidate`
+  (a share being merged in).
+- **`events`:** append-only log of every move, copy, purge and delete:
+  - time, run, operation and status (`pending` / `done` / `failed`);
+  - from and to paths, and the location and content involved;
+  - the keeper and a reason;
+  - any error.
+
+  It answers "where did this file go and why", drives the purgatory view,
+  and makes undo possible.
+
+Rules:
+- Only proven duplicates enter purgatory, and only with a keeper: the
+  location of the proven-identical copy that stays. Keepers are referenced
+  by location id, so they survive later moves (for example, organizing the
+  keeper into the authority tree).
+- Originals move into the authority tree as transfer events. A unique file
+  never goes to purgatory.
+- **Safe delete.** A purgatory file may be deleted only while its keeper:
+  - is present;
+  - points at the same content;
+  - still has the stored size and mtime;
+  - is not itself in purgatory or deleted.
+
+  The database never deletes the last present copy of a piece of content.
+  A purgatory file failing these checks is flagged for restore.
+- **Moves are journaled:** event `pending` -> filesystem operation -> event
+  `done` plus location update in one transaction. On startup, pending
+  events are reconciled against the disk:
+  - a rename is atomic, so exactly one of the two paths exists;
+  - an interrupted cross-volume copy is re-verified against the stored
+    digest, then finished or rolled back.
+
+Simplifications decided while planning:
+- **No import of the old cache.** Its 64-bit hashes are useless under
+  BLAKE3, and its dates and perceptual data are keyed by path, not content.
+  The old snapshot is left on disk, ignored; the first run re-hashes.
+- **The proof drops the decoded-pixel layer.** Proven = equal whole-file
+  digest, or equal full image-data digest. Pixel-equal files with
+  different encodings stay unproven, the safe direction. Decoding remains
+  for the Similar tab.
+
 ### Done when
 
 - A counting reader in tests proves:
@@ -199,7 +259,13 @@ questions; none hashes a file itself. Per file:
   on the same volume.
 - The never-purge-unproven rule still holds: purge only on matching full
   hashes plus an unchanged size and mtime.
-- The existing cache is migrated; the old format remains loadable.
+- Location rows keep their id across moves; copies share a content row;
+  every move, purge and delete is in `events`.
+- A purgatory file can't enter without a keeper, and can't be deleted when
+  its keeper is missing, changed, in purgatory or deleted. Tests cover
+  each refusal.
+- An interrupted move (pending event) is reconciled on startup, for both
+  rename and cross-volume copy, with tests for each crash point.
 
 ## 3. WP2 — Hash the Synology share on the Synology
 
