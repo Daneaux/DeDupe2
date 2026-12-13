@@ -325,3 +325,268 @@ fn decode(path: &Path) -> Option<DecodedRecord> {
         dhash: gradient_hash_of(&image),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn fixture(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/TestImages")
+            .join(rel)
+    }
+
+    fn copy_to(dir: &Path, rel: &str, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::copy(fixture(rel), &path).unwrap();
+        path
+    }
+
+    fn no_progress(_: usize, _: usize) {}
+
+    #[test]
+    fn shallow_is_computed_once_then_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let service = HashService::in_memory().unwrap();
+
+        let first = service.shallow(&photo).unwrap();
+        let second = service.shallow(&photo).unwrap();
+        assert!(!first.reused);
+        assert!(second.reused);
+        assert_eq!(first.record, second.record);
+        assert_eq!(first.record, extract::shallow(&photo).unwrap());
+        assert!(first.record.decoded);
+        assert_eq!(first.location, second.location);
+    }
+
+    #[test]
+    fn full_is_computed_once_and_also_answers_shallow() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let service = HashService::in_memory().unwrap();
+
+        let first = service.full(&photo).unwrap();
+        let second = service.full(&photo).unwrap();
+        assert!(!first.reused);
+        assert!(second.reused);
+        assert_eq!(first.content, second.content);
+        let record = extract::full(&photo).unwrap();
+        assert_eq!(first.content.bytes, Some(record.bytes));
+        assert_eq!(first.content.bytes_sea, record.bytes_sea);
+        assert_eq!(first.content.image_data, record.image_data);
+
+        let shallow = service.shallow(&photo).unwrap();
+        assert!(shallow.reused, "the full pass stored the shallow record");
+        assert_eq!(shallow.record, record.shallow);
+    }
+
+    #[test]
+    fn a_changed_file_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let service = HashService::in_memory().unwrap();
+        let before = service.full(&photo).unwrap();
+
+        std::fs::copy(fixture("png/IMG_5526.PNG"), &photo).unwrap();
+        let after = service.full(&photo).unwrap();
+        assert!(!after.reused);
+        assert_ne!(after.content.bytes, before.content.bytes);
+        assert_eq!(after.location, before.location, "same file instance");
+    }
+
+    #[test]
+    fn missing_paths_and_folders_are_errors_and_store_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = HashService::in_memory().unwrap();
+        assert!(matches!(
+            service.shallow(&dir.path().join("missing.jpg")),
+            Err(ServiceError::Io(_))
+        ));
+        assert!(matches!(service.full(dir.path()), Err(ServiceError::Io(_))));
+        let volume = service.identity().locate(dir.path()).unwrap().file;
+        assert!(service
+            .store()
+            .locations_under(&volume.volume, &volume.rel_path)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_are_remembered_until_they_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "locked.jpg");
+        std::fs::set_permissions(&photo, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&photo).is_ok() {
+            return; // running as root: permissions aren't enforced
+        }
+        let service = HashService::in_memory().unwrap();
+
+        assert!(matches!(
+            service.shallow(&photo),
+            Err(ServiceError::Unreadable(_))
+        ));
+        assert!(matches!(
+            service.full(&photo),
+            Err(ServiceError::Unreadable(_))
+        ));
+        let (_, row) = service.observe(&photo).unwrap();
+        assert!(row.unreadable.is_some());
+
+        // Fixing it and changing it clears the verdict.
+        std::fs::set_permissions(&photo, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&photo, b"now readable").unwrap();
+        assert!(service.shallow(&photo).is_ok());
+    }
+
+    #[test]
+    fn proofs_come_from_stored_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let copy = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "b.jpg");
+        let variant = copy_to(dir.path(), "jpg-exif-mod/image1-exif.JPG", "c.jpg");
+        let other = copy_to(dir.path(), "png/IMG_5526.PNG", "d.png");
+        let lookalike = dir.path().join("e.jpg");
+        let mut bytes = std::fs::read(&original).unwrap();
+        let mut at = bytes.len() - 200;
+        while bytes[at] == 0xFF || bytes[at - 1] == 0xFF || bytes[at] == 0xFE {
+            at -= 1;
+        }
+        bytes[at] ^= 0x01;
+        std::fs::write(&lookalike, bytes).unwrap();
+
+        let service = HashService::in_memory().unwrap();
+        let full = |p: &Path| service.full(p).unwrap();
+        let (a, b, c, d, e) = (
+            full(&original),
+            full(&copy),
+            full(&variant),
+            full(&other),
+            full(&lookalike),
+        );
+
+        assert_eq!(service.prove(&a, &b).unwrap(), Proof::Same, "byte copy");
+        assert_eq!(a.content.id, b.content.id, "copies share one content row");
+        assert_eq!(
+            service.prove(&a, &c).unwrap(),
+            Proof::Same,
+            "metadata-only variant"
+        );
+        assert_ne!(a.content.id, c.content.id);
+        assert_eq!(service.prove(&a, &d).unwrap(), Proof::Different);
+        assert_eq!(
+            service.prove(&a, &e).unwrap(),
+            Proof::Different,
+            "lookalike"
+        );
+        assert_eq!(
+            service.shallow(&lookalike).unwrap().record,
+            service.shallow(&original).unwrap().record,
+            "the lookalike does collide on the 64 KB hash"
+        );
+    }
+
+    #[test]
+    fn capture_dates_are_read_once_including_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let blank = dir.path().join("blank.jpg");
+        std::fs::write(&blank, b"no metadata").unwrap();
+        let service = HashService::in_memory().unwrap();
+
+        let date = service.capture_date(&photo).unwrap();
+        assert!(
+            date.as_deref().is_some_and(|d| d.starts_with("2022-08-17")),
+            "{date:?}"
+        );
+        let (_, row) = service.observe(&photo).unwrap();
+        assert_eq!(row.capture_date, Some(date.clone()));
+
+        assert_eq!(service.capture_date(&blank).unwrap(), None);
+        let (_, row) = service.observe(&blank).unwrap();
+        assert_eq!(
+            row.capture_date,
+            Some(None),
+            "\"no date\" is remembered too"
+        );
+    }
+
+    #[test]
+    fn decoded_data_is_stored_and_undecodable_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let junk = dir.path().join("junk.jpg");
+        std::fs::write(&junk, b"not an image").unwrap();
+        let service = HashService::in_memory().unwrap();
+
+        let first = service.decoded(&photo).unwrap().unwrap();
+        let (_, row) = service.observe(&photo).unwrap();
+        assert_eq!(row.decoded, Some(first));
+        assert_eq!(service.decoded(&photo).unwrap(), Some(first));
+
+        assert_eq!(service.decoded(&junk).unwrap(), None);
+        let (_, row) = service.observe(&junk).unwrap();
+        assert_eq!(row.decoded, None);
+    }
+
+    #[test]
+    fn batches_keep_order_report_progress_and_isolate_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec![
+            copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg"),
+            dir.path().join("missing.jpg"),
+            copy_to(dir.path(), "png/IMG_5526.PNG", "b.png"),
+        ];
+        let service = HashService::in_memory().unwrap();
+        let calls = Mutex::new(Vec::new());
+        let progress = |done: usize, total: usize| calls.lock().unwrap().push((done, total));
+
+        let results = service.full_batch(&paths, &progress);
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results[0].as_ref().unwrap().located.path,
+            std::fs::canonicalize(&paths[0]).unwrap()
+        );
+        assert!(results[1].is_err());
+        assert!(results[2].is_ok());
+        let mut seen = calls.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, vec![(1, 3), (2, 3), (3, 3)]);
+
+        let again = service.full_batch(&paths, &no_progress);
+        assert!(again[0].as_ref().unwrap().reused && again[2].as_ref().unwrap().reused);
+    }
+
+    #[test]
+    fn on_disk_change_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let service = HashService::in_memory().unwrap();
+        service.full(&photo).unwrap();
+        let (_, row) = service.observe(&photo).unwrap();
+        assert!(service.unchanged_on_disk(&row));
+
+        std::fs::write(&photo, b"rewritten").unwrap();
+        assert!(!service.unchanged_on_disk(&row));
+        std::fs::remove_file(&photo).unwrap();
+        assert!(!service.unchanged_on_disk(&row));
+    }
+
+    #[test]
+    fn results_are_not_stored_when_the_file_changed_while_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = copy_to(dir.path(), "jpg-exif-mod/image1.JPG", "a.jpg");
+        let service = HashService::in_memory().unwrap();
+        let located = service.identity().locate(&photo).unwrap();
+
+        std::fs::write(&photo, b"changed meanwhile").unwrap();
+        assert!(matches!(
+            service.ensure_unchanged(&located),
+            Err(ServiceError::Changed(_))
+        ));
+    }
+}

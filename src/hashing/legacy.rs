@@ -574,3 +574,48 @@ mod tests {
         assert_eq!(store.location(&file).unwrap().unwrap().stat.size, 99);
     }
 }
+
+#[cfg(test)]
+mod compatibility {
+    use super::*;
+
+    /// The values the old cache stored for image1.JPG are exactly what the
+    /// new extractor computes, so imported results are reused, not redone.
+    #[test]
+    fn imported_hashes_equal_the_new_extractor() {
+        let data = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-cache-v6.bin"),
+        )
+        .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        import_tree(parse(&data).unwrap().root, &store, &|key| {
+            KeyTarget::Volume(VolumeId::new(key))
+        })
+        .unwrap();
+        let volume = store.roots().unwrap();
+        assert!(volume.is_empty());
+        let key = parse(&data)
+            .unwrap()
+            .root
+            .children
+            .keys()
+            .next()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let rows = store.locations_under(&VolumeId::new(key), "").unwrap();
+        let a = rows
+            .iter()
+            .find(|r| r.file.rel_path.ends_with("2020/07-30 trip/a.jpg"))
+            .unwrap();
+
+        let image =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/TestImages/jpg-exif-mod/image1.JPG");
+        let fresh = crate::hashing::extract::full(&image).unwrap();
+        assert_eq!(a.shallow, Some(fresh.shallow));
+        let content = store.content(a.content.unwrap()).unwrap().unwrap();
+        assert_eq!(content.bytes_sea, fresh.bytes_sea);
+        assert_eq!(content.image_sea, fresh.image_sea);
+        assert_eq!(content.size, fresh.size);
+    }
+}
