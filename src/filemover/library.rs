@@ -217,7 +217,10 @@ pub fn default_purgatory(sources: &[PathBuf]) -> PathBuf {
 }
 
 fn collect_files(source: &Path, out: &mut Vec<SourceFile>) -> Result<(), FileMoverError> {
-    for entry in WalkDir::new(source).into_iter() {
+    for entry in WalkDir::new(source)
+        .into_iter()
+        .filter_entry(|e| !crate::image_reader::is_skipped_dir(e))
+    {
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;

@@ -183,13 +183,34 @@ fn detect_file_type(path: &Path) -> Result<FileType, ImageReaderError> {
     }
 }
 
-/// Whether a path has a supported image extension (jpeg/heic/raw/etc.), and so
-/// should be considered during duplicate scanning and merging.
+/// Folders no media walk enters (matched case-insensitively by name,
+/// anywhere below the walked root):
+/// - `@eaDir`: Synology's thumbnails and index data, which would otherwise
+///   look like thousands of extra photos;
+/// - `#recycle` and `#snapshot`: Synology's recycle bin and snapshots;
+/// - `.dedupe2`: DeDupe2's own share folder (marker and hash database).
+pub const SKIPPED_DIRS: &[&str] = &["@eaDir", "#recycle", "#snapshot", ".dedupe2"];
+
+/// Whether a walk should skip this entry and everything below it: a folder
+/// named in [`SKIPPED_DIRS`]. The walked root itself is never skipped.
+pub fn is_skipped_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_dir()
+        && entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| SKIPPED_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name)))
+}
+
 /// Recursively list every supported image/video file under `dir`, sorted.
 /// The single definition of "what counts as media" for scans and transfers.
+/// Folders in [`SKIPPED_DIRS`] are not entered.
 pub fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>, ImageReaderError> {
     let mut out = Vec::new();
-    for entry in WalkDir::new(dir) {
+    for entry in WalkDir::new(dir)
+        .into_iter()
+        .filter_entry(|e| !is_skipped_dir(e))
+    {
         // A tree can change while a long scan runs (a folder renamed or a
         // file deleted mid-walk). Skipping the unreadable entry keeps the
         // rest of the scan useful instead of aborting after minutes of work;
@@ -217,6 +238,8 @@ pub fn is_video(path: &Path) -> bool {
     )
 }
 
+/// Whether a path has a supported image extension (jpeg/heic/raw/etc.), and so
+/// should be considered during duplicate scanning and merging.
 pub fn is_supported_image(path: &Path) -> bool {
     match extension_of(path) {
         Some(ext) => {

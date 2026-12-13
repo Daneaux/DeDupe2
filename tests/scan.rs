@@ -150,3 +150,52 @@ fn scan_reports_progress_once_per_file_across_roots() {
     assert!(tree.files.is_empty());
     assert!(calls.into_inner().unwrap().is_empty());
 }
+
+#[test]
+fn walker_skips_synology_and_dedupe2_folders() {
+    use dedupe2::image_reader::collect_image_files;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let jpg = fixture("jpg-exif-mod/image1.JPG");
+    write_file(root, "2020/a.jpg", &jpg);
+    write_file(root, "2020/@eaDir/a.jpg/SYNOPHOTO_THUMB_XL.jpg", &jpg);
+    write_file(root, "@eaDir/b.jpg", &jpg);
+    write_file(root, "#recycle/2019/old.jpg", &jpg);
+    write_file(root, "#snapshot/GMT+01-2024.01.01/2020/a.jpg", &jpg);
+    write_file(root, ".dedupe2/stray.jpg", &jpg);
+    // Matched case-insensitively.
+    write_file(root, "2021/@EADIR/c.jpg", &jpg);
+    // Names that only look similar are kept.
+    write_file(root, "2020/eaDir/d.jpg", &jpg);
+    write_file(root, "recycle/e.jpg", &jpg);
+    write_file(root, "2020/@eaDir.jpg", &jpg); // a file, not a folder
+
+    let found: Vec<String> = collect_image_files(root)
+        .unwrap()
+        .iter()
+        .map(|p| {
+            p.strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            "2020/@eaDir.jpg",
+            "2020/a.jpg",
+            "2020/eaDir/d.jpg",
+            "recycle/e.jpg"
+        ]
+    );
+
+    // A skipped name as the walked root itself is still walked.
+    let inside = collect_image_files(&root.join("@eaDir")).unwrap();
+    assert_eq!(inside.len(), 1);
+
+    // The scan sees the same files.
+    let tree = scan_tree(root, &hashing(), &|_, _| {}).unwrap();
+    assert_eq!(tree.stats.files, 4);
+}
