@@ -73,7 +73,7 @@
     <div class="collection-head">
       <span class="collection-title">Originals</span>
       <span class="badge badge-ok">{{ b_only_count }}</span>
-      <span class="collection-sub">photos only in B{% if unreadable_dated_count > 0 %} &middot; {{ unreadable_dated_count }} unreadable file(s) dated from their folder{% endif %}</span>
+      <span class="collection-sub">photos only in B</span>
       <form method="post" action="/compare/exif" id="compare-exif-form" class="merge-form">
         <input type="hidden" name="originals" value="{{ originals_all }}" />
         <input type="hidden" name="a" value="{{ a }}" />
@@ -117,7 +117,7 @@
     <div class="collection-head">
       <span class="collection-title">Unreadable</span>
       <span class="badge badge-dirty">{{ unreadable_count }}</span>
-      <span class="collection-sub">could not be decoded</span>
+      <span class="collection-sub">Could not read or decode these files. Excluded from Originals.</span>
     </div>
     <div class="table-tools">
       <input type="text" class="table-filter" id="compare-filter-unreadable" placeholder="filter this table…" />

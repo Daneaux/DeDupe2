@@ -77,7 +77,7 @@ On failure the batch stops and reports completed moves without rolling them back
 server memory. **Deep scan** sends a comparison ID and checks the files in
 each group. A candidate matching several destination copies counts once in
 the confirmed file list. The results show up to 500 example false positives.
-All unmatched candidates go into the originals list. After a server restart
+Only verified differences join the originals list. Read failures stay unresolved. After a server restart
 or if a comparison has expired, run **Compare** again.
 
 ## Merging unchanged backups
@@ -147,8 +147,12 @@ is proven identical to a copy that stays:
    (hard link, case variant), and anything never fully read all mean the
    file stays where it is.
 
-Files that can't be read or decoded are never treated as duplicates of each
-other. When identical copies differ only in metadata, the one with an
+Compare Folders keeps unreadable or undecodable files out of Originals
+even when their folder provides a date. A cached raw prefix for such a file
+does not qualify as an image match. The next scan retries older TIFF decode
+failures automatically, including files with 16-bit strip offsets or lengths.
+
+When identical copies differ only in metadata, the one with an
 embedded capture date wins, then the larger file, then the shorter name.
 
 The **Similar** tab is the exception by design: similar images are *not*

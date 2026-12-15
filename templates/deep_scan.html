@@ -2,7 +2,7 @@
   <div class="panel-toolbar">
     <div class="toolbar-title">
       <h2>Deep Scan</h2>
-      <span class="subtitle">{{ checked }} pairs checked · {{ kept }} confirmed duplicates · {{ removed_count }} removed as false positives{% if covered > 0 %} · {{ covered }} shallow-only matches already covered by a confirmed duplicate{% endif %}{% if cache_reused > 0 || cache_computed > 0 %} · cache: {{ cache_reused }} reused / {{ cache_computed }} computed{% endif %}</span>
+      <span class="subtitle">{{ checked }} pairs checked · {{ kept }} confirmed duplicates · {% if unresolved_count > 0 %}{{ unresolved_count }} candidates unresolved due to read errors{% else %}{{ removed_count }} removed as false positives{% endif %}{% if covered > 0 %} · {{ covered }} shallow-only matches already covered by a confirmed duplicate{% endif %}{% if cache_reused > 0 || cache_computed > 0 %} · cache: {{ cache_reused }} reused / {{ cache_computed }} computed{% endif %}</span>
     </div>
   </div>
 
@@ -11,9 +11,9 @@
   {% else %}
   <article class="collection">
     <div class="collection-head">
-      <span class="collection-title">Removed false positives</span>
+      <span class="collection-title">Unconfirmed matches</span>
       <span class="badge badge-dirty">{{ removed_count }}</span>
-      <span class="collection-sub">Added to originals. {% if removed_count > 500 %}Showing the first 500.{% endif %}</span>
+      <span class="collection-sub">Only verified differences go to Originals. Candidates with read errors stay out. {% if removed_count > 500 %}Showing the first 500.{% endif %}</span>
     </div>
     <div class="table-scroll">
       <table class="compare-table">

@@ -686,6 +686,26 @@ fn upsert_full(conn: &Connection, record: &FullRecord) -> Result<ContentId> {
         .query_row(&sql, [blob(&record.bytes)], content_from_row)
         .optional()?;
     if let Some(row) = by_blake3 {
+        // A newer reader can locate image data in previously unrecognized
+        // bytes. Only fill missing digests after both whole-file hashes and
+        // the size agree. Never replace a conflicting image digest.
+        if row.size == record.size
+            && row.bytes_sea == record.bytes_sea
+            && row.image_data.is_none()
+            && row.image_sea.is_none()
+            && record.image_data.is_some()
+            && record.image_sea.is_some()
+        {
+            conn.execute(
+                "UPDATE contents SET image_blake3 = ?2, image_sea = ?3 WHERE id = ?1",
+                params![
+                    row.id,
+                    record.image_data.as_ref().map(blob),
+                    record.image_sea.map(|v| v as i64)
+                ],
+            )?;
+            return Ok(row.id);
+        }
         if row.size != record.size
             || row.bytes_sea != record.bytes_sea
             || row.image_data != record.image_data
@@ -950,7 +970,7 @@ impl Store {
         self.write(|tx| {
             let row = require_location(tx, location)?;
             // A forced refresh can expose changes even with identical size and mtime.
-            if row.shallow.is_some_and(|old| old.hash != record.hash) {
+            if row.shallow.is_some_and(|old| old != *record) {
                 tx.execute(
                     "UPDATE locations SET content_id=NULL, decoded=NULL, date_known=0,
                      capture_date=NULL WHERE id=?1",

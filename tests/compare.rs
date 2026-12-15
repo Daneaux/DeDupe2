@@ -1320,3 +1320,120 @@ fn compare_snapshots_classifies_without_touching_the_filesystem() {
     );
     assert_eq!(cmp.unreadable, vec![PathBuf::from("/b/broken")]);
 }
+
+// Classic TIFF with its IFD after the pixels. A converter can store the
+// small offset (8) as SHORT while the strip byte count needs LONG.
+fn short_offset_tiff(pixels: &[u8], metadata: u32, big: bool) -> Vec<u8> {
+    let word = if big {
+        u16::to_be_bytes
+    } else {
+        u16::to_le_bytes
+    };
+    let long = if big {
+        u32::to_be_bytes
+    } else {
+        u32::to_le_bytes
+    };
+    let mut data = if big { b"MM".to_vec() } else { b"II".to_vec() };
+    data.extend(word(42));
+    data.extend(long(8 + pixels.len() as u32));
+    data.extend(pixels);
+    let tags = [
+        (256, 3, 256),
+        (257, 3, pixels.len() as u32 / 256),
+        (258, 3, 8),
+        (259, 3, 1),
+        (262, 3, 1),
+        (273, 3, 8),
+        (277, 3, 1),
+        (278, 3, pixels.len() as u32 / 256),
+        (
+            279,
+            if pixels.len() > 65535 { 4 } else { 3 },
+            pixels.len() as u32,
+        ),
+        (297, 3, metadata),
+    ];
+    data.extend(word(tags.len() as u16));
+    for (tag, kind, value) in tags {
+        data.extend(word(tag));
+        data.extend(word(kind));
+        data.extend(long(1));
+        if kind == 3 {
+            data.extend(word(value as u16));
+            data.extend(word(0));
+        } else {
+            data.extend(long(value));
+        }
+    }
+    data.extend(long(0));
+    data
+}
+
+#[test]
+fn tiff_short_offsets_upgrade_cached_fallbacks_and_match_across_folders() {
+    use dedupe2::hashing::{Digest, FullRecord, Proof, ShallowRecord};
+    use dedupe2::scanner::compare::{deep_scan_pairs, DupPair};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("library");
+    let b = tmp.path().join("source");
+    let service = hashing();
+    for (big, len) in [(false, 131072), (true, 4096)] {
+        let pixels = vec![if big { 13 } else { 31 }; len];
+        let a_file = a.join(format!("2004/converted/{len}.tif"));
+        let b_file = b.join(format!("backup/2004-12-03/converted/{len}.TIFF"));
+        for (path, tag) in [(&a_file, 1), (&b_file, 2)] {
+            let bytes = short_offset_tiff(&pixels, tag, big);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &bytes).unwrap();
+            let (_, row) = service.observe(path).unwrap();
+            let shallow = ShallowRecord {
+                hash: seahash::hash(&bytes[..bytes.len().min(65536)]),
+                decoded: false,
+            };
+            if tag == 1 {
+                service.store().set_shallow(row.id, &shallow).unwrap();
+            } else {
+                let old = FullRecord {
+                    size: bytes.len() as u64,
+                    bytes: Digest::of(&bytes),
+                    bytes_sea: seahash::hash(&bytes),
+                    image_data: None,
+                    image_sea: None,
+                    shallow,
+                };
+                service.store().set_full(row.id, &old).unwrap();
+            }
+        }
+        let cmp = compare_folders(&a, &b, &service, &|_, _| {}).unwrap();
+        assert!(cmp.unreadable.is_empty() && cmp.b_only.is_empty());
+        assert!(cmp
+            .duplicates
+            .iter()
+            .any(|g| g.a.contains(&a_file) && g.b.contains(&b_file)));
+        for path in [&a_file, &b_file] {
+            let shallow = service.shallow(path).unwrap();
+            assert!(shallow.reused && shallow.record.decoded);
+            assert_eq!(
+                shallow.record.hash,
+                seahash::hash(&pixels[..pixels.len().min(65536)])
+            );
+        }
+        let result = deep_scan_pairs(
+            &[DupPair {
+                a: a_file.clone(),
+                b: b_file.clone(),
+            }],
+            &service,
+            &|_, _| {},
+        );
+        assert_eq!(result.confirmed_b, vec![b_file.clone()]);
+        let left = service.full(&a_file).unwrap();
+        let right = service.full(&b_file).unwrap();
+        assert!(left.reused && right.reused);
+        assert_ne!(left.content.bytes, right.content.bytes);
+        assert_eq!(left.content.image_data, Some(Digest::of(&pixels)));
+        assert_eq!(service.prove(&left, &right).unwrap(), Proof::Same);
+    }
+}

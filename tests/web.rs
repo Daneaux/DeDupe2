@@ -207,7 +207,7 @@ async fn deep_scan_web_flow_never_removes_byte_identical_pairs() {
         "byte-identical pair must be confirmed in the deep scan result: {html}"
     );
     assert!(
-        !html.contains("Removed false positives"),
+        !html.contains("Unconfirmed matches"),
         "byte-identical pair must not be removed: {html}"
     );
 }
@@ -272,7 +272,7 @@ async fn deep_scan_suppresses_cross_rows_and_originals_when_every_b_matches() {
     let grouped = body_string(res.into_body()).await;
     assert!(grouped.contains("4 pairs checked") && grouped.contains("2 confirmed duplicates"));
     assert!(grouped.contains("2 shallow-only matches already covered"));
-    assert!(!grouped.contains("Removed false positives"));
+    assert!(!grouped.contains("Unconfirmed matches"));
 
     let pairs = [
         format!(
@@ -315,7 +315,7 @@ async fn deep_scan_suppresses_cross_rows_and_originals_when_every_b_matches() {
     assert!(html.contains("2 confirmed duplicates"));
     assert!(html.contains("2 shallow-only matches already covered"));
     assert!(
-        !html.contains("Removed false positives"),
+        !html.contains("Unconfirmed matches"),
         "cross rows must not surface: {html}"
     );
     // originals list is empty, so the EXIF scan button must be disabled.
@@ -395,7 +395,7 @@ async fn purgatory_rejects_empty_inputs() {
 }
 
 #[tokio::test]
-async fn unreadable_files_in_date_folders_join_originals_and_get_dated() {
+async fn unreadable_files_stay_out_of_originals_even_with_a_folder_date() {
     let root = tempfile::tempdir().unwrap();
     let a = root.path().join("a");
     let b = root.path().join("b");
@@ -425,32 +425,17 @@ async fn unreadable_files_in_date_folders_join_originals_and_get_dated() {
     assert_eq!(res.status(), StatusCode::OK);
     let html = body_string(res.into_body()).await;
 
-    assert!(
-        html.contains("unreadable file(s) dated from their folder"),
-        "hint missing: {html}"
-    );
+    assert!(html.contains("Excluded from Originals"));
+    assert!(html.contains("garbage.jpg") && html.contains("garbage2.jpg"));
+    assert!(html.contains("name=\"originals\" value=\"\""));
 
-    // The exif form's originals input must contain the dated file only.
-    let marker = "name=\"originals\" value=\"";
-    let start = html.find(marker).expect("originals input") + marker.len();
-    let end = start + html[start..].find('"').unwrap();
-    let originals = &html[start..end];
-    assert!(
-        originals.contains(&dated.display().to_string()),
-        "dated unreadable file must be an original: {originals}"
-    );
-    assert!(
-        !originals.contains(&undated.display().to_string()),
-        "undated unreadable file must not be an original: {originals}"
-    );
-
-    // And the EXIF pass dates it from the folder.
+    // Explicitly requesting a date still allows the folder proxy.
     let res = app()
         .oneshot(form_request(
             "/compare/exif",
             format!(
                 "originals={}&a={}",
-                urlencode(originals),
+                urlencode(&dated.display().to_string()),
                 urlencode(&a.display().to_string())
             ),
         ))
@@ -2831,4 +2816,23 @@ async fn similar_review_requires_unchanged_plan_and_handles_shared_home() {
     assert_eq!(fs::read(purg.join("B/exact.jpg")).unwrap(), old);
     assert!(b.join("unchecked.jpg").exists());
     assert!(!small.exists());
+}
+
+#[tokio::test]
+async fn deep_scan_does_not_promote_unverified_candidates_to_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.jpg");
+    let candidate = write_junk(dir.path(), "candidate.jpg");
+    let pairs = format!("{}\t{}", missing.display(), candidate);
+    let res = app()
+        .oneshot(form_request(
+            "/compare/deep",
+            format!("pairs={}", urlencode(&pairs)),
+        ))
+        .await
+        .unwrap();
+    let html = body_string(res.into_body()).await;
+    assert!(html.contains("unresolved due to read errors"), "{html}");
+    assert!(html.contains("name=\"originals\" value=\"\""));
+    assert!(html.contains("name=\"pairs\" value=\"\""));
 }

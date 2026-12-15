@@ -16,6 +16,7 @@ use tokio_stream::Stream;
 
 use crate::scanner::compare::{
     compare_folders, deep_scan_groups, deep_scan_pairs, Comparison, DupPair, DuplicateGroup,
+    CONTENT_DIFFERS,
 };
 use crate::web::common::{
     parse_paths, require_dir, require_disjoint_trees, sse_stream, to_string, DupRowView, Msg,
@@ -87,9 +88,6 @@ struct CompareResultTemplate {
     comparison_id: String,
     pair_count: usize,
     unreadable_count: usize,
-    /// Unreadable files sitting in a date-named folder: still placeable, so
-    /// they are folded into the originals list (dated by folder proxy).
-    unreadable_dated_count: usize,
     originals_all: String,
 }
 
@@ -114,6 +112,7 @@ struct DeepScanTemplate {
     kept: usize,
     covered: usize,
     removed_count: usize,
+    unresolved_count: usize,
     removed: Vec<DeepPairView>,
     originals_input: String,
     destination: String,
@@ -289,12 +288,25 @@ async fn compare_deep(
         let cache_reused = after.reused.saturating_sub(before.reused);
         let cache_computed = after.computed.saturating_sub(before.computed);
 
-        // False positives (b side) join the originals list.
+        // A failed read on either side cannot establish uniqueness. Older
+        // clients may submit multiple pairs for the same candidate.
+        let unresolved: std::collections::HashSet<_> = outcome
+            .removed
+            .iter()
+            .filter(|pair| pair.reason != CONTENT_DIFFERS)
+            .map(|pair| &pair.b)
+            .collect();
         let mut originals: Vec<String> = parse_paths(originals_input)
             .into_iter()
             .map(|p| to_string(&p))
             .collect();
-        originals.extend(outcome.removed.iter().map(|pair| to_string(&pair.b)));
+        originals.extend(
+            outcome
+                .removed
+                .iter()
+                .filter(|pair| !unresolved.contains(&pair.b))
+                .map(|pair| to_string(&pair.b)),
+        );
         originals.sort();
         originals.dedup();
         let originals_input = originals.join("\n");
@@ -304,6 +316,7 @@ async fn compare_deep(
             &outcome,
             &DeepScanContext {
                 originals_input: &originals_input,
+                unresolved_count: unresolved.len(),
                 destination: &destination,
                 format: &format,
                 valid_count,
@@ -320,6 +333,7 @@ async fn compare_deep(
 
 /// Everything the deep-scan page shows besides the scan outcome itself.
 struct DeepScanContext<'a> {
+    unresolved_count: usize,
     /// Originals carried over from the compare page (one path per line).
     originals_input: &'a str,
     destination: &'a str,
@@ -359,6 +373,7 @@ fn render_deep_scan(
         kept: outcome.confirmed.len(),
         covered: outcome.covered,
         removed_count: outcome.removed.len(),
+        unresolved_count: ctx.unresolved_count,
         removed,
         originals_input: ctx.originals_input.to_string(),
         destination: ctx.destination.to_string(),
@@ -421,21 +436,13 @@ fn render_compare(
     let unreadable_all: Vec<String> = cmp.unreadable.iter().map(to_string).collect();
     let unreadable_json = serde_json::to_string(&unreadable_all).unwrap_or_else(|_| "[]".into());
 
-    // Unreadable files (decoder failed on both extension and content sniff)
-    // that live in a date-named folder are still placeable: the folder proxy
-    // gives them a date, so they join the originals and flow through the
-    // EXIF scan like everything else. Without a folder date they stay out.
-    let mut originals: Vec<String> = cmp.b_only.iter().map(to_string).collect();
-    let mut unreadable_dated_count = 0usize;
-    for p in &cmp.unreadable {
-        if crate::exif::folder_proxy_date(p).is_some() {
-            originals.push(to_string(p));
-            unreadable_dated_count += 1;
-        }
-    }
-    originals.sort();
-    originals.dedup();
-    let originals_all = originals.join("\n");
+    // A date identifies a destination, not whether a file is unique.
+    let originals_all = cmp
+        .b_only
+        .iter()
+        .map(to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let tpl = CompareResultTemplate {
         a: a.to_string(),
@@ -455,7 +462,6 @@ fn render_compare(
             })
         },
         unreadable_count: cmp.unreadable.len(),
-        unreadable_dated_count,
         originals_all,
         a_json,
         b_json,

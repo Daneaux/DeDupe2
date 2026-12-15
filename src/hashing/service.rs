@@ -114,8 +114,16 @@ pub struct HashService {
     identity: Arc<Identity>,
     pub(crate) options: ScanOptions,
     sightings: Mutex<HashMap<VolumeId, Instant>>,
+    // Retry old TIFF raw-prefix fallbacks once per unchanged file per
+    // service. Successful retries persist in the normal decoded cache.
+    checked_tiffs: Arc<Mutex<HashMap<LocationId, FileStat>>>,
     reused: AtomicUsize,
     computed: AtomicUsize,
+}
+
+fn is_tiff(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff"))
 }
 
 impl HashService {
@@ -131,6 +139,7 @@ impl HashService {
             identity: Arc::new(identity),
             options: ScanOptions::default(),
             sightings: Mutex::default(),
+            checked_tiffs: Default::default(),
             reused: AtomicUsize::new(0),
             computed: AtomicUsize::new(0),
         }
@@ -143,6 +152,7 @@ impl HashService {
             identity: self.identity.clone(),
             options,
             sightings: Mutex::default(),
+            checked_tiffs: self.checked_tiffs.clone(),
             reused: AtomicUsize::new(0),
             computed: AtomicUsize::new(0),
         }
@@ -213,6 +223,12 @@ impl HashService {
         Ok((located, row))
     }
 
+    fn retry_tiff(&self, located: &Located, row: &LocationRow) -> bool {
+        row.shallow.is_some_and(|s| !s.decoded)
+            && is_tiff(&located.path)
+            && self.checked_tiffs.lock().unwrap().get(&row.id) != Some(&located.stat)
+    }
+
     /// The shallow stage: the stored result, or headers + 64 KB read now.
     pub fn shallow(&self, path: &Path) -> Result<Shallow> {
         let (located, row) = self.observe(path)?;
@@ -220,6 +236,9 @@ impl HashService {
     }
 
     fn shallow_observed(&self, located: Located, row: LocationRow) -> Result<Shallow> {
+        if self.retry_tiff(&located, &row) {
+            return self.read_shallow(located, row);
+        }
         if let Some(record) = row.shallow {
             self.count(true);
             return Ok(Shallow {
@@ -242,6 +261,12 @@ impl HashService {
         };
         self.ensure_unchanged(&located)?;
         self.store.set_shallow(row.id, &record)?;
+        if !record.decoded && is_tiff(&located.path) {
+            self.checked_tiffs
+                .lock()
+                .unwrap()
+                .insert(row.id, located.stat);
+        }
         self.count(false);
         Ok(Shallow {
             located,
@@ -254,6 +279,9 @@ impl HashService {
     /// The full stage: the stored content, or one full read now.
     pub fn full(&self, path: &Path) -> Result<Full> {
         let (located, row) = self.observe(path)?;
+        if self.retry_tiff(&located, &row) {
+            return self.read_full(located, row);
+        }
         if let Some(content) = row.content {
             if let Some(content) = self.store.content(content)? {
                 self.count(true);
@@ -281,7 +309,11 @@ impl HashService {
         let (located, row) = self.observe_on(path, Some(volume))?;
         use super::volumes::Mode;
         match mode {
-            Mode::Refresh if row.shallow.is_some() && row.unreadable.is_none() => {
+            Mode::Refresh
+                if row.shallow.is_some()
+                    && row.unreadable.is_none()
+                    && !self.retry_tiff(&located, &row) =>
+            {
                 self.count(true);
                 Ok(())
             }
@@ -297,6 +329,12 @@ impl HashService {
         };
         self.ensure_unchanged(&located)?;
         let id = self.store.set_full(row.id, &record)?;
+        if !record.shallow.decoded && is_tiff(&located.path) {
+            self.checked_tiffs
+                .lock()
+                .unwrap()
+                .insert(row.id, located.stat);
+        }
         let content = self.content_row(id)?;
         self.count(false);
         Ok(Full {

@@ -1,5 +1,5 @@
 //! TIFF-based raws (CR2, NEF, ARW, DNG, ORF, RW2, PEF, plain TIFF …),
-//! byte-identical to the old `image_reader::raw::tiff::raw_data`: of all
+//! using the old `image_reader::raw::tiff::raw_data` selection rule: of all
 //! IFDs (the IFD chain and their sub-IFDs), the largest candidate wins —
 //! an IFD's strips (concatenated in strip order), its tiles (in tile
 //! order), or Panasonic raw data (from `PanaOffsets` to the end of the
@@ -35,9 +35,9 @@ pub(super) fn stream<R: Read + Seek>(src: &mut Src<R>) -> Parse<Stream> {
     }
 
     let mut best: Option<Extents> = None;
-    for ifd in ifds {
+    for &ifd in &ifds {
         if ifd.has_entry(TiffCommonTag::StripOffsets) {
-            if let Some(x) = strips(src, ifd)? {
+            if let Some(x) = strips(src, ifd, false)? {
                 track(&mut best, x);
             }
         }
@@ -49,6 +49,18 @@ pub(super) fn stream<R: Read + Seek>(src: &mut Src<R>) -> Parse<Stream> {
         if ifd.has_entry(TiffCommonTag::PanaOffsets) {
             if let Some(x) = panasonic(src, ifd)? {
                 track(&mut best, x);
+            }
+        }
+    }
+    // The old rawler strip_data helper only accepted LONG. Classic TIFF
+    // also allows SHORT offsets and counts. Preserve existing successful
+    // RAW selections (including previews) when extending the fallback.
+    if best.is_none() {
+        for ifd in ifds {
+            if ifd.has_entry(TiffCommonTag::StripOffsets) {
+                if let Some(x) = strips(src, ifd, true)? {
+                    track(&mut best, x);
+                }
             }
         }
     }
@@ -112,17 +124,57 @@ fn longs<R: Read + Seek>(
     }
 }
 
-/// rawler's `IFD::strip_data`: `Ok(None)` where it returned an error;
-/// [`Fail::Bad`] where it panicked (no strips; u32 overflow).
-fn strips<R: Read + Seek>(src: &mut Src<R>, ifd: &IFD) -> Parse<Option<Extents>> {
+fn strip_values<R: Read + Seek>(
+    src: &mut Src<R>,
+    ifd: &IFD,
+    tag: TiffCommonTag,
+    allow_short: bool,
+) -> Parse<Option<Vec<u32>>> {
+    if allow_short {
+        if let Some(Entry {
+            value: Value::Short(values),
+            embedded,
+            ..
+        }) = ifd.get_entry(tag)
+        {
+            let bytes = values.len() as u64 * 2;
+            if bytes < SKIP_LARGE {
+                return Ok(Some(values.iter().copied().map(u32::from).collect()));
+            }
+            // SrcReader skips large arrays. Re-read their actual bytes,
+            // honoring the TIFF byte order instead of using placeholders.
+            let at = u64::from(ifd.base) + u64::from(embedded.ok_or(Fail::Bad)?);
+            let raw = src.vec_at(at, bytes, bytes)?;
+            let decode = if ifd.endian == Endian::Little {
+                u16::from_le_bytes
+            } else {
+                u16::from_be_bytes
+            };
+            return Ok(Some(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from(decode(*b)))
+                    .collect(),
+            ));
+        }
+    }
+    longs(src, ifd, tag)
+}
+
+fn strips<R: Read + Seek>(
+    src: &mut Src<R>,
+    ifd: &IFD,
+    allow_short: bool,
+) -> Parse<Option<Extents>> {
     let len = src.len();
     let (Some(offsets), Some(sizes)) = (
-        longs(src, ifd, TiffCommonTag::StripOffsets)?,
-        longs(src, ifd, TiffCommonTag::StripByteCounts)?,
+        strip_values(src, ifd, TiffCommonTag::StripOffsets, allow_short)?,
+        strip_values(src, ifd, TiffCommonTag::StripByteCounts, allow_short)?,
     ) else {
         return Ok(None);
     };
-    if offsets.len() != sizes.len() {
+    if offsets.len() != sizes.len() || (allow_short && sizes.contains(&0)) {
         return Ok(None);
     }
     let first = *offsets.first().ok_or(Fail::Bad)?;
