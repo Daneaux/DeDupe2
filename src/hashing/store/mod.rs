@@ -1004,6 +1004,21 @@ impl Store {
         })
     }
 
+    /// Reflect a removed backup folder in one transaction, without loading
+    /// every cached photo or changing the history of deleted locations.
+    pub(crate) fn mark_folder_gone(&self, volume: &VolumeId, prefix: &str) -> Result<()> {
+        if prefix.is_empty() {
+            return refused("Cannot mark a whole volume gone");
+        }
+        self.write(|tx| {
+            let sql = format!(
+                "UPDATE locations AS l SET state = 'gone' WHERE {UNDER} AND l.state NOT IN ('deleted', 'gone')"
+            );
+            tx.execute(&sql, under_params(volume, prefix))?;
+            Ok(())
+        })
+    }
+
     /// Live locations whose path is `prefix` or lies under it (`""` = the
     /// whole volume), ordered by path.
     pub fn locations_under(&self, volume: &VolumeId, prefix: &str) -> Result<Vec<LocationRow>> {
@@ -1165,6 +1180,14 @@ impl Store {
     /// - a destination already held by another live location, or the
     ///   destination of another pending move.
     pub fn begin_move(&self, intent: &MoveIntent) -> Result<EventId> {
+        self.begin_move_with_verification(intent, true)
+    }
+
+    pub(super) fn begin_move_with_verification(
+        &self,
+        intent: &MoveIntent,
+        verify_hash: bool,
+    ) -> Result<EventId> {
         self.write(|tx| {
             let loc = require_location(tx, intent.location)?;
             let here = show(&loc.file);
@@ -1220,6 +1243,20 @@ impl Store {
                     show(&intent.to)
                 ));
             }
+            // A size-only transfer cannot carry proof of the source's bytes
+            // to a new location. Clear it atomically with the pending event
+            // so crash recovery cannot rely on it either.
+            if !verify_hash {
+                if intent.op != MoveOp::Transfer {
+                    return refused("Only backup transfers may skip hashing".to_string());
+                }
+                tx.execute(
+                    "UPDATE locations SET shallow_hash = NULL, shallow_decoded = NULL, \
+                     unreadable = NULL, date_known = 0, capture_date = NULL, \
+                     decoded = NULL, content_id = NULL WHERE id = ?1",
+                    [loc.id],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO events (run, at, kind, status, location_id, content_id, \
                  from_volume, from_path, to_volume, to_path, keeper_id, reason) \
@@ -1229,7 +1266,7 @@ impl Store {
                     now_secs(),
                     kind_str(EventKind::Move(intent.op)),
                     loc.id,
-                    loc.content,
+                    if verify_hash { loc.content } else { None },
                     intent.from.volume.as_str(),
                     intent.from.rel_path,
                     intent.to.volume.as_str(),

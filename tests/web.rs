@@ -2066,6 +2066,7 @@ async fn verify_rehome_moves_a_misfiled_photo_and_reverifies() {
 async fn every_route_is_mounted() {
     let gets = [
         "/",
+        "/backups",
         "/consolidate",
         "/compare",
         "/sets",
@@ -2078,6 +2079,8 @@ async fn every_route_is_mounted() {
         "/cache-status",
     ];
     let posts = [
+        "/backups/preview",
+        "/backups/run",
         "/consolidate/preview",
         "/consolidate/run",
         "/compare/run",
@@ -2178,4 +2181,418 @@ async fn requests_from_other_sites_are_forbidden() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn backups_preview_rechecks_and_moves_only_missing_name_size_pairs() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("library");
+    let b = temp.path().join("backup one");
+    let c = temp.path().join("backup two");
+    for dir in [&a, &b, &c] {
+        fs::create_dir_all(dir.join("sub")).unwrap();
+    }
+    fs::write(a.join("known.bin"), b"aaa").unwrap();
+    fs::write(b.join("sub/known.bin"), b"bbb").unwrap();
+    fs::write(b.join("known.bin"), b"larger").unwrap();
+    fs::write(b.join("sub/new.txt"), b"one").unwrap();
+    fs::write(c.join("new.txt"), b"two").unwrap();
+    fs::write(c.join("other.txt"), b"one").unwrap();
+    let form = format!(
+        "authority={}&sources={}%0A{}",
+        urlencode(&a.display().to_string()),
+        urlencode(&b.display().to_string()),
+        urlencode(&c.display().to_string())
+    );
+    let router = app();
+    let request = |url: &'static str, body: String| {
+        let router = router.clone();
+        async move {
+            let res = router.oneshot(form_request(url, body)).await.unwrap();
+            let status = res.status();
+            let text = body_string(res.into_body()).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        }
+    };
+    let plan = request("/backups/preview", form.clone()).await;
+    assert_eq!(plan["authority_files"], 1);
+    assert_eq!(plan["already_present"], 1);
+    assert_eq!(plan["repeated"], 1);
+    assert_eq!(plan["entries"].as_array().unwrap().len(), 3);
+    assert!(b.join("sub/new.txt").exists());
+    assert!(!a.join("sub/new.txt").exists());
+
+    let confirmed = format!("{form}&token={}", plan["token"].as_str().unwrap());
+    fs::write(a.join("new.txt"), b"xxx").unwrap();
+    let stale = router
+        .clone()
+        .oneshot(form_request("/backups/run", confirmed.clone()))
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(c.join("other.txt").exists());
+    fs::remove_file(a.join("new.txt")).unwrap();
+
+    let result = request("/backups/run", confirmed).await;
+    assert_eq!(result["moved"], 3, "{result}");
+    assert_eq!(fs::read(a.join("known.bin")).unwrap(), b"aaa");
+    assert_eq!(
+        fs::read(a.join("Backup conflicts 1/known.bin")).unwrap(),
+        b"larger"
+    );
+    assert_eq!(fs::read(a.join("sub/new.txt")).unwrap(), b"one");
+    assert!(!b.join("sub/new.txt").exists());
+    assert!(b.join("sub/known.bin").exists());
+    assert!(c.join("new.txt").exists());
+    assert_eq!(
+        request("/backups/preview", form).await["entries"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn backups_reject_empty_or_overlapping_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = urlencode(&temp.path().display().to_string());
+    std::fs::create_dir(temp.path().join("nested")).unwrap();
+    for sources in [String::new(), dir.clone(), format!("{dir}/nested")] {
+        let res = app()
+            .oneshot(form_request(
+                "/backups/preview",
+                format!("authority={dir}&sources={sources}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn backups_folder_choices_apply_to_branches_and_bind_the_move() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let authority = base.join("library");
+    let source = base.join("Disk/Backup");
+    fs::create_dir(&authority).unwrap();
+    fs::create_dir_all(source.join("Photos/Trip/Day1")).unwrap();
+    fs::write(source.join("Photos/Trip/Day1/a.jpg"), b"a").unwrap();
+    fs::write(source.join("Photos/Trip/b.jpg"), b"b").unwrap();
+    fs::write(source.join("Photos/c.jpg"), b"c").unwrap();
+    let form = format!(
+        "authority={}&sources={}",
+        urlencode(authority.to_str().unwrap()),
+        urlencode(source.to_str().unwrap())
+    );
+    let layout = serde_json::json!({
+        (source.to_str().unwrap()): base.join("Disk"),
+        (source.join("Photos/Trip").to_str().unwrap()): source.join("Photos/Trip")
+    });
+    let chosen = format!("{form}&layout={}", urlencode(&layout.to_string()));
+    let router = app();
+    let res = router
+        .clone()
+        .oneshot(form_request("/backups/preview", chosen.clone()))
+        .await
+        .unwrap();
+    let plan: serde_json::Value =
+        serde_json::from_str(&body_string(res.into_body()).await).unwrap();
+    let token = plan["token"].as_str().unwrap();
+    let paths = ["Trip/Day1/a.jpg", "Trip/b.jpg", "Disk/Backup/Photos/c.jpg"];
+    for path in paths {
+        assert!(plan["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["target"] == authority.join(path).to_str().unwrap()));
+    }
+    let stale = router
+        .clone()
+        .oneshot(form_request(
+            "/backups/run",
+            format!("{form}&token={token}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let res = router
+        .oneshot(form_request(
+            "/backups/run",
+            format!("{chosen}&token={token}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    for path in paths {
+        assert!(authority.join(path).is_file());
+    }
+}
+
+#[tokio::test]
+async fn backup_background_move_retains_result_across_page_loads() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = temp.path().join("library");
+    let source = temp.path().join("source");
+    std::fs::create_dir(&library).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("test.bin"), b"test").unwrap();
+    let state = dedupe2::web::AppState::in_memory();
+    let cached = state.hashing.full(&source.join("test.bin")).unwrap();
+    let router = dedupe2::web::app_with_state(state.clone());
+    let form = format!(
+        "authority={}&sources={}",
+        urlencode(library.to_str().unwrap()),
+        urlencode(source.to_str().unwrap())
+    );
+    let preview = router
+        .clone()
+        .oneshot(form_request("/backups/preview", form.clone()))
+        .await
+        .unwrap();
+    let plan: serde_json::Value =
+        serde_json::from_str(&body_string(preview.into_body()).await).unwrap();
+    let res = router
+        .clone()
+        .oneshot(form_request(
+            "/backups/run",
+            format!(
+                "{form}&background=true&verify_hash=false&token={}",
+                plan["token"].as_str().unwrap()
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let get = |uri: &'static str| {
+        let router = router.clone();
+        async move {
+            let res = router
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            body_string(res.into_body()).await
+        }
+    };
+    for _ in 0..100 {
+        let status: serde_json::Value =
+            serde_json::from_str(&get("/backups/status").await).unwrap();
+        if status["state"] == "finished" {
+            assert_eq!(status["outcome"]["moved"], 1);
+            let page = get("/backups").await;
+            assert!(page.contains("backup-progress"));
+            assert!(page.contains(r#"id="backup-verify" checked"#));
+            let store = state.hashing.store();
+            let moved = store.location_by_id(cached.location).unwrap().unwrap();
+            assert!(moved.content.is_none());
+            let events = store.events_for(cached.location).unwrap();
+            assert!(events[0].reason.contains("size-only"));
+            assert!(events[0].content.is_none());
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&get("/backups/status").await).unwrap(),
+                status
+            );
+            return;
+        }
+        assert_eq!(status["state"], "running", "{status}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("backup did not finish");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_folder_removal_rechecks_contents_and_refreshes_source_priority() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let library = base.join("authority");
+    let source = base.join("a");
+    let other = base.join("other");
+    let folder = source.join("b/c/d/e");
+    for dir in [&library, &folder, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(folder.join("foobar.exe"), b"abc").unwrap();
+    fs::write(folder.join(".DS_Store"), b"hidden").unwrap();
+    fs::write(folder.join("duplicate"), b"dup").unwrap();
+    fs::write(library.join("duplicate"), b"dup").unwrap();
+    fs::write(source.join("keep"), b"safe").unwrap();
+    fs::write(other.join("foobar.exe"), b"abc").unwrap();
+    std::os::unix::fs::symlink(&library, folder.join("link")).unwrap();
+    let state = dedupe2::web::AppState::in_memory();
+    let cached = state.hashing.full(&folder.join("foobar.exe")).unwrap();
+    let router = dedupe2::web::app_with_state(state.clone());
+    let post = |url: &'static str, body: String, expected: StatusCode| {
+        let router = router.clone();
+        async move {
+            let res = router.oneshot(form_request(url, body)).await.unwrap();
+            let status = res.status();
+            let text = body_string(res.into_body()).await;
+            assert_eq!(status, expected, "{text}");
+            if status.is_success() {
+                serde_json::from_str::<serde_json::Value>(&text).unwrap()
+            } else {
+                serde_json::Value::Null
+            }
+        }
+    };
+    let form = format!(
+        "authority={}&sources={}%0A{}&layout=%7B%7D",
+        urlencode(library.to_str().unwrap()),
+        urlencode(source.to_str().unwrap()),
+        urlencode(other.to_str().unwrap())
+    );
+    let plan = post("/backups/preview", form.clone(), StatusCode::OK).await;
+    let request = |path: &Path| {
+        format!(
+            "{form}&token={}&folder={}",
+            plan["token"].as_str().unwrap(),
+            urlencode(path.to_str().unwrap())
+        )
+    };
+    let review = "/backups/folder/review";
+    let remove = "/backups/folder/remove";
+    for forbidden in [
+        &base,
+        &library,
+        &folder.join("link"),
+        &source.join("../authority"),
+    ] {
+        post(review, request(forbidden), StatusCode::CONFLICT).await;
+    }
+    let details = post(review, request(&folder), StatusCode::OK).await;
+    assert_eq!(details["items"], 4);
+    assert_eq!(details["bytes"], 12);
+    post(remove, request(&folder), StatusCode::CONFLICT).await;
+    let confirmed = |details: &serde_json::Value| {
+        format!(
+            "{}&permanent=true&confirmation={}",
+            request(&folder),
+            details["confirmation"].as_str().unwrap()
+        )
+    };
+    fs::write(folder.join(".DS_Store"), b"changed").unwrap();
+    post(remove, confirmed(&details), StatusCode::CONFLICT).await;
+    assert!(folder.exists());
+    let details = post(review, request(&folder), StatusCode::OK).await;
+    post(remove, confirmed(&details), StatusCode::OK).await;
+    assert!(!folder.exists());
+    assert!(folder.parent().unwrap().is_dir());
+    assert!(source.join("keep").is_file());
+    assert!(library.join("duplicate").is_file());
+    assert_eq!(
+        state
+            .hashing
+            .store()
+            .location_by_id(cached.location)
+            .unwrap()
+            .unwrap()
+            .state,
+        dedupe2::hashing::store::LocationState::Gone
+    );
+    let next = post("/backups/preview", form, StatusCode::OK).await;
+    assert_eq!(next["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        next["entries"][1]["source"],
+        other.join("foobar.exe").to_str().unwrap()
+    );
+    assert_ne!(next["token"], plan["token"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_scan_streams_each_tree_and_skips_unreadable_entries() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let authority = base.join("authority");
+    let first = base.join("first");
+    let second = base.join("second");
+    let locked = authority.join("private");
+    let unreadable = first.join("document.pdf");
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(&unreadable, b"abc").unwrap();
+    fs::write(second.join("document.pdf"), b"abc").unwrap();
+    fs::write(first.join("readable.txt"), b"other").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0)).unwrap();
+    let blocked = fs::File::open(&unreadable).is_err() && fs::read_dir(&locked).is_err();
+    if !blocked {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        return; // Privileged test process bypasses Unix permissions.
+    }
+
+    let router = app();
+    let form = format!(
+        "authority={}&sources={}%0A{}",
+        urlencode(authority.to_str().unwrap()),
+        urlencode(first.to_str().unwrap()),
+        urlencode(second.to_str().unwrap())
+    );
+    let scan = || async {
+        let response = router
+            .clone()
+            .oneshot(form_request(
+                "/backups/preview",
+                format!("{form}&stream=true"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+        let body = body_string(response.into_body()).await;
+        let mut messages: Vec<serde_json::Value> = body
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let plan = messages.pop().unwrap();
+        for side in 0..3 {
+            let updates: Vec<_> = messages.iter().filter(|m| m["side"] == side).collect();
+            assert_eq!(updates.first().unwrap()["fraction"], 0.0);
+            assert_eq!(updates.last().unwrap()["done"], true);
+            assert_eq!(updates.last().unwrap()["fraction"], 1.0);
+        }
+        assert_eq!(plan["skipped"].as_array().unwrap().len(), 2);
+        assert!(plan["skipped"][0].as_str().unwrap().contains("private"));
+        assert!(plan["skipped"][1]
+            .as_str()
+            .unwrap()
+            .contains("document.pdf"));
+        plan
+    };
+    let plan = scan().await;
+    assert_eq!(plan["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        plan["entries"][1]["source"],
+        second.join("document.pdf").to_str().unwrap()
+    );
+    let result = router
+        .clone()
+        .oneshot(form_request(
+            "/backups/run",
+            format!("{form}&token={}", plan["token"].as_str().unwrap()),
+        ))
+        .await
+        .unwrap();
+    let outcome: serde_json::Value =
+        serde_json::from_str(&body_string(result.into_body()).await).unwrap();
+    assert_eq!(outcome["moved"], 2);
+    assert_eq!(outcome["skipped"], plan["skipped"]);
+    assert!(unreadable.exists());
+    // The skipped authority subtree is still reported when nothing remains to move.
+    let response = router
+        .oneshot(form_request("/backups/preview", form))
+        .await
+        .unwrap();
+    let last: serde_json::Value =
+        serde_json::from_str(&body_string(response.into_body()).await).unwrap();
+    assert_eq!(last["entries"], serde_json::json!([]));
+    assert!(last["skipped"][0].as_str().unwrap().contains("private"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
 }

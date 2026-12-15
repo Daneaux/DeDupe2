@@ -122,6 +122,40 @@ impl HashService {
         reason: &str,
         run: Option<&str>,
     ) -> Result<Moved, MoveError> {
+        self.move_inner(src, target, (op, keeper), reason, run, true)
+    }
+
+    pub(crate) fn move_backup(
+        &self,
+        src: &Path,
+        target: &Path,
+        run: &str,
+        verify_hash: bool,
+    ) -> Result<Moved, MoveError> {
+        let reason = if verify_hash {
+            "missing backup filename and size"
+        } else {
+            "missing backup filename and size (size-only transfer)"
+        };
+        self.move_inner(
+            src,
+            target,
+            (MoveOp::Transfer, None),
+            reason,
+            Some(run),
+            verify_hash,
+        )
+    }
+
+    fn move_inner(
+        &self,
+        src: &Path,
+        target: &Path,
+        (op, keeper): (MoveOp, Option<&Path>),
+        reason: &str,
+        run: Option<&str>,
+        verify_hash: bool,
+    ) -> Result<Moved, MoveError> {
         if std::fs::symlink_metadata(target).is_ok() {
             return Err(MoveError::Transfer(TransferError::TargetExists(
                 target.to_path_buf(),
@@ -147,7 +181,7 @@ impl HashService {
             .identity()
             .resolve(&row.file)
             .unwrap_or_else(|| src.to_path_buf());
-        let expected = match row.content {
+        let expected = match row.content.filter(|_| verify_hash) {
             Some(id) => self.store().content(id)?.and_then(|c| c.bytes),
             None => None,
         };
@@ -162,20 +196,28 @@ impl HashService {
             self.store().forget(stale.id)?;
         }
 
-        let event = self.store().begin_move(&MoveIntent {
-            run: run.map(str::to_string),
-            op,
-            location: row.id,
-            from: row.file.clone(),
-            to,
-            keeper: keeper_id,
-            reason: reason.to_string(),
-        })?;
+        let event = self.store().begin_move_with_verification(
+            &MoveIntent {
+                run: run.map(str::to_string),
+                op,
+                location: row.id,
+                from: row.file.clone(),
+                to,
+                keeper: keeper_id,
+                reason: reason.to_string(),
+            },
+            verify_hash,
+        )?;
         let fs_op = match op {
             MoveOp::Copy => Operation::Copy,
             _ => Operation::Move,
         };
-        match safe_fs::transfer(&source, target, fs_op, expected) {
+        let result = if verify_hash {
+            safe_fs::transfer(&source, target, fs_op, expected)
+        } else {
+            safe_fs::move_size_only(&source, target)
+        };
+        match result {
             Ok(done) => {
                 let recorded = std::fs::metadata(target)
                     .map_err(|e| e.to_string())

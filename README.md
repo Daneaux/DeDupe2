@@ -5,7 +5,7 @@ moves the extra copies out of the way, and organizes what's left into dated
 folders. It runs as a small local web app: you point it at folders, review
 what it found, and decide what happens to each file.
 
-**It never deletes anything.** Files it removes from a library go to a
+Automatic duplicate cleanup sends extra copies to a
 *purgatory* folder you choose, keeping their original folder layout, so you
 can inspect them and empty purgatory yourself when you're satisfied.
 
@@ -36,11 +36,59 @@ can drive it.
 |---|---|
 | **Compare Folders** | Compare a library (A) against a candidate tree (B): files only in A, only in B, and in both. Run **Deep scan** to prove the matches, move proven duplicates to purgatory, and copy or move B's originals into A by capture date. |
 | **Compare Sets** | Compare one tree against several candidate trees at once: what each candidate adds and what is shared. |
+| **Merge Backups** | Preview and move missing files from multiple unchanged backups into one authority folder by filename and size. |
 | **Consolidate** | Within one year folder, merge same-date event folders (`07-30` and `07-30 Hawaii`) into one and move proven duplicates to purgatory. |
 | **Organize** | Move or copy a tree into a destination laid out by capture date, using a template such as `YYYY/MM-DD <folder description>`. Files that already exist at the destination are left where they are. |
 | **Verify** | Check that every file sits in the folder its capture date implies, and re-home the ones that don't. |
 | **Similar** | Find visually similar images (resized, recompressed, edited) by perceptual hash, within one tree or between two, and decide per row which copy to keep. |
 | **Settings** | See where the hash database lives and what it holds; move it, tidy it, or clear it. |
+
+## Merging unchanged backups
+
+In **Merge Backups**, enter an existing authority folder and one source
+folder per line. Choose separate trees, then select **Preview moves**.
+The preview compares exact, case-sensitive filenames (including extensions)
+and byte sizes anywhere in each tree. It skips symlinks, `.dedupe2` and
+`.DS_Store`. Two different files with the same name and size count as a
+match. Use this only when the backups have stayed unchanged.
+
+Each root has its own progress bar, current directory, and running counts.
+Percentages estimate how much of the tree has been visited. The scan
+checks that prospective source files open without reading their contents.
+Unreadable files and subfolders appear under **Skipped** with the reason.
+A skipped authority subfolder can hide matches. Check the list before moving.
+The authority root itself must be readable.
+
+The first source listed takes priority. Matching files stay where they are.
+Click a folder name in the **Source** column to keep that folder and everything
+below it. For example, clicking `Trip` in `/Disk/Backup/Photos/Trip/Day1/a.jpg`
+sends it to `Trip/Day1/a.jpg` under the authority. This applies to every file
+in that branch. Clicking `Disk` keeps the entire path starting at `Disk` for
+this source only. **Reset folder choices** restores the source-relative layout.
+
+Review the proposed destinations before moving. The app uses numbered
+`Backup conflicts` folders for occupied paths. It rechecks the plan before
+moving. The comparison itself reads no file contents.
+
+**Verify cross-drive copies with BLAKE3 hashes** is on by default. Uncheck it
+to skip hashing during backup moves. The app still flushes the copy to disk,
+checks its size and rechecks the source metadata before removing the source.
+This faster check cannot detect corruption that preserves file size. Moves
+on the same volume normally use a rename with either setting.
+
+### Removing a source folder
+
+In the Merge Backups preview, click **Delete folder…** on a file. The dialog
+starts at its containing folder. You can also select an ancestor up to the
+source root. Check the full path and item count before confirming. This
+removes the folder and **everything in it**, including hidden files, nested
+folders, and duplicates omitted from the table.
+
+**Move to Trash** uses macOS Trash. If unavailable, the app reports an error.
+**Delete permanently** bypasses Trash and cannot be undone. These explicit
+folder operations bypass purgatory and the individual file move journal.
+After removal the app updates the cache and compares the remaining sources
+again, so another copy of a missing file may appear.
 
 ## How duplicates are decided
 
@@ -69,12 +117,12 @@ embedded capture date wins, then the larger file, then the shorter name.
 The **Similar** tab is the exception by design: similar images are *not*
 identical, and you choose which to keep.
 
-A move within one volume is a rename (no bytes copied); across volumes it
-is copy, then verify against the stored BLAKE3 digest, then remove the
-source. A failure at any step leaves the source untouched, and existing
+A move within one volume normally uses a rename. Across volumes the app
+copies the file and verifies it before removing the source. Only Merge
+Backups offers the size-only option described above. A failure at any step leaves the source untouched, and existing
 files are never overwritten: name collisions get a ` (1)` suffix.
 
-Every move, copy, purge and delete is logged in the database before it
+Individual file moves, copies, purges and deletes are logged before the app
 touches the disk and marked done (or failed) after. If the app stops in
 between, the next start settles the move from what is on disk; when both
 copies exist and differ, both are kept and the move is reported.

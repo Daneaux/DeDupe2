@@ -56,6 +56,8 @@ body {
 }
 
 .tabs {
+    overflow-x: auto;
+    white-space: nowrap;
     display: flex;
     gap: 0.25rem;
     height: 100%;
@@ -967,3 +969,64 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.backup-path {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.9;
+}
+
+.backup-path button {
+  font: inherit;
+  color: var(--primary);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 4px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.backup-path button:hover {
+  text-decoration: underline;
+}
+
+.backup-path button[aria-pressed="true"] {
+  color: var(--primary-ink);
+  background: var(--primary);
+}
+
+#backup-delete {
+  width: min(36rem, 92vw);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  padding: 1.5rem;
+  overflow-wrap: anywhere;
+}
+#backup-delete::backdrop { background: rgb(0 0 0 / 45%); }
+#backup-delete h2 { margin-top: 0; }
+#backup-delete .modal-actions { margin-top: 1.5rem; }
+#backup-folder { width: 100%; }
+#backup-folder-path { white-space: pre-wrap; }
+
+#backup-scans {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: .75rem;
+}
+.backup-scan {
+  display: grid;
+  gap: .35rem;
+  background: var(--surface);
+  padding: .8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+.backup-scan small { color: var(--muted); }
+.backup-scan progress, #backup-progress { width: 100%; accent-color: var(--primary); }
+#backup-skip-list, #backup-errors { overflow-wrap: anywhere; }
+#backup-skip-list { max-height: 22rem; overflow: auto; }

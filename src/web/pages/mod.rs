@@ -5,6 +5,7 @@ use axum::Router;
 
 use super::AppState;
 
+mod backups;
 mod compare;
 mod consolidate;
 mod files;
@@ -18,6 +19,7 @@ mod verify;
 /// Every page's routes, merged.
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .merge(backups::routes())
         .merge(compare::routes())
         .merge(consolidate::routes())
         .merge(files::routes())

@@ -10,7 +10,8 @@
 //!   file keeps its inode, and there is nothing to verify;
 //! - a copy (and a move across volumes) writes a new destination and confirms
 //!   it is identical to the source (same length and same BLAKE3 digest)
-//!   before the source is removed;
+//!   before the source is removed. Backup moves may explicitly opt into
+//!   size-only checks, which cannot detect same-length corruption;
 //! - any failure before that point leaves the source untouched and removes
 //!   only the partial copy this call created.
 
@@ -49,7 +50,10 @@ impl fmt::Display for TransferError {
             Self::CreateDir(e) => write!(f, "cannot create destination folder: {e}"),
             Self::TargetExists(p) => write!(f, "destination already exists: {}", p.display()),
             Self::Copy(e) => write!(f, "copy failed: {e}"),
-            Self::VerifyMismatch => write!(f, "verification failed: destination bytes differ"),
+            Self::VerifyMismatch => write!(
+                f,
+                "verification failed: source changed or destination differs"
+            ),
             Self::RemoveSource(e) => write!(
                 f,
                 "copied and verified, but source removal failed (both copies exist): {e}"
@@ -80,8 +84,7 @@ pub(crate) struct Transferred {
     pub renamed_in_place: bool,
 }
 
-/// Which mechanisms a transfer may use. Production code always uses
-/// [`Strategy::AUTO`]; tests switch mechanisms off to exercise the
+/// Which mechanisms a transfer may use. Tests switch mechanisms off to exercise the
 /// cross-volume path on a single disk.
 #[derive(Debug, Clone, Copy)]
 struct Strategy {
@@ -89,12 +92,14 @@ struct Strategy {
     rename: bool,
     /// A copy may be a copy-on-write clone where the filesystem supports it.
     clone: bool,
+    verify_hash: bool,
 }
 
 impl Strategy {
     const AUTO: Self = Self {
         rename: true,
         clone: true,
+        verify_hash: true,
     };
 }
 
@@ -114,6 +119,20 @@ pub(crate) fn transfer(
     expected: Option<Digest>,
 ) -> Result<Transferred, TransferError> {
     transfer_with(src, target, op, expected, Strategy::AUTO)
+}
+
+/// Only for an explicit opt-out in Merge Backups.
+pub(crate) fn move_size_only(src: &Path, target: &Path) -> Result<Transferred, TransferError> {
+    transfer_with(
+        src,
+        target,
+        Operation::Move,
+        None,
+        Strategy {
+            verify_hash: false,
+            ..Strategy::AUTO
+        },
+    )
 }
 
 fn transfer_with(
@@ -143,9 +162,13 @@ fn transfer_with(
         }
     }
 
-    let expected = match expected {
-        Some(digest) => digest,
-        None => file_digest(src).map_err(|e| TransferError::SourceHash(e.to_string()))?,
+    let expected = if strategy.verify_hash {
+        Some(match expected {
+            Some(digest) => digest,
+            None => file_digest(src).map_err(|e| TransferError::SourceHash(e.to_string()))?,
+        })
+    } else {
+        None
     };
     create_parent(target)?;
     copy_new(src, target, &src_meta, strategy.clone)?;
@@ -160,7 +183,11 @@ fn transfer_with(
             return discard(TransferError::Copy(e));
         }
     }
-    if !is_identical(target, src_meta.len(), expected) {
+    let verified = match expected {
+        Some(digest) => is_identical(target, src_meta.len(), digest),
+        None => size_only_matches(src, target, &src_meta),
+    };
+    if !verified {
         return discard(TransferError::VerifyMismatch);
     }
     if op == Operation::Move {
@@ -349,6 +376,31 @@ pub(crate) fn delete_file(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+/// Explicit, separately confirmed source-folder removal. A failed Trash
+/// operation must never silently turn into a permanent deletion.
+pub(super) fn remove_backup_folder(folder: &Path, permanent: bool) -> Result<(), String> {
+    if permanent {
+        return fs::remove_dir_all(folder)
+            .map_err(|e| format!("Deletion may be incomplete. Preview again. {e}"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let result = std::process::Command::new("/usr/bin/trash")
+            .arg(folder)
+            .output()
+            .map_err(|e| format!("Could not use Trash: {e}"))?;
+        if result.status.success() && !folder.try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        Err(format!(
+            "Could not move the folder to Trash. {}",
+            String::from_utf8_lossy(&result.stderr)
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("Move to Trash is only available on macOS.".into())
+}
+
 /// Remove every empty directory below `dir`, bottom-up. `dir` itself is
 /// kept.
 pub(super) fn prune_empty_children(dir: &Path) {
@@ -380,6 +432,13 @@ fn probe(path: &Path) -> io::Result<Option<fs::Metadata>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn size_only_matches(src: &Path, target: &Path, before: &fs::Metadata) -> bool {
+    use crate::hashing::identity::FileStat;
+    fs::symlink_metadata(target).is_ok_and(|m| m.is_file() && m.len() == before.len())
+        && fs::symlink_metadata(src)
+            .is_ok_and(|m| m.is_file() && FileStat::of(&m) == FileStat::of(before))
 }
 
 fn is_identical(path: &Path, expected_len: u64, expected: Digest) -> bool {
@@ -707,11 +766,13 @@ mod tests {
     const BYTE_COPY: Strategy = Strategy {
         rename: false,
         clone: false,
+        verify_hash: true,
     };
     /// Copy as across volumes, but clone where the filesystem can.
     const CLONE_COPY: Strategy = Strategy {
         rename: false,
         clone: true,
+        verify_hash: true,
     };
     const ALL: [Strategy; 3] = [Strategy::AUTO, CLONE_COPY, BYTE_COPY];
 
@@ -1088,6 +1149,36 @@ mod tests {
     // ---- the copy path (cross-volume move, every copy) ----------------
 
     #[cfg(unix)]
+    #[test]
+    fn size_only_move_skips_digest_checks_but_checks_length_and_source_stat() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("target");
+        write(&src, b"abcd");
+        let before = fs::metadata(&src).unwrap();
+        write(&dst, b"abc");
+        assert!(!size_only_matches(&src, &dst, &before));
+        write(&dst, b"wxyz");
+        assert!(size_only_matches(&src, &dst, &before));
+        let strategy = Strategy {
+            verify_hash: false,
+            ..BYTE_COPY
+        };
+        let wrong = Some(Digest::of(b"different"));
+        assert!(matches!(
+            transfer_with(&src, &dst, Operation::Move, wrong, strategy),
+            Err(TransferError::TargetExists(_))
+        ));
+        assert_eq!(read(&src), b"abcd");
+        assert_eq!(read(&dst), b"wxyz");
+        write(&src, b"changed");
+        assert!(!size_only_matches(&src, &dst, &before));
+        let new = dir.path().join("new");
+        transfer_with(&src, &new, Operation::Move, wrong, strategy).unwrap();
+        assert_eq!(read(&new), b"changed");
+        assert!(!src.exists());
+    }
+
     #[test]
     fn forced_copy_move_verifies_then_removes_the_source() {
         for strategy in [CLONE_COPY, BYTE_COPY] {

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{{ title }}</title>
   <link rel="stylesheet" href="/static/vendor/tabulator.min.css?v=1" />
-  <link rel="stylesheet" href="/static/style.css?v=13" />
+  <link rel="stylesheet" href="/static/style.css?v=17" />
   <script src="/static/vendor/tabulator.min.js?v=1"></script>
 </head>
 <body>
@@ -15,6 +15,7 @@
       <a class="tab tab-link{% if page == "consolidate" %} active{% endif %}" href="/consolidate">Consolidate</a>
       <a class="tab tab-link{% if page == "compare" %} active{% endif %}" href="/compare">Compare Folders</a>
       <a class="tab tab-link{% if page == "sets" %} active{% endif %}" href="/sets">Compare Sets</a>
+      <a class="tab tab-link{% if page == "backups" %} active{% endif %}" href="/backups">Merge Backups</a>
       <a class="tab tab-link{% if page == "organize" %} active{% endif %}" href="/organize">Organize</a>
       <a class="tab tab-link{% if page == "similar" %} active{% endif %}" href="/similar">Similar</a>
       <a class="tab tab-link{% if page == "settings" %} active{% endif %}" href="/settings">Settings</a>

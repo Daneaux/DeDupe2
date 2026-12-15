@@ -2,7 +2,8 @@
 //!
 //! Every move or copy is a journaled event of the hashing service
 //! ([`crate::hashing::HashService::move_file`]), which goes through
-//! [`safe_fs`]: copies are byte-verified before a source is removed,
+//! [`safe_fs`]: copies are verified before a source is removed (by hash
+//! unless a backup move explicitly requests a size check),
 //! destinations are never overwritten, and name collisions are resolved by
 //! [`naming`]. Nothing here hashes a file to identify it: duplicates are
 //! nominated and proven by the hashing service.
@@ -11,6 +12,7 @@
 //! here so callers use `crate::filemover::...` regardless of where an item
 //! lives.
 
+pub mod backups;
 mod consolidate;
 mod dates;
 mod dedupe;

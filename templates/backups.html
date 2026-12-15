@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel" role="tabpanel">
+  <div class="panel-toolbar">
+    <div class="toolbar-title">
+      <h2>Merge Backups</h2>
+      <span class="subtitle">Find missing files by exact filename and byte size across all subfolders.</span>
+    </div>
+  </div>
+  <form method="post" action="/backups/preview" id="backups-form">
+    <label class="field">
+      <span>Authority folder</span>
+      <input type="text" name="authority" required placeholder="/Volumes/Library" />
+      <span class="hint">Missing files move here with their subfolders. Occupied paths go to numbered Backup conflicts folders.</span>
+    </label>
+    <label class="field">
+      <span>Source folders</span>
+      <textarea name="sources" required rows="4" placeholder="/Volumes/Backup A&#10;/Volumes/Backup B"></textarea>
+      <span class="hint">One folder per line. The first matching copy wins. All other copies stay in place.</span>
+    </label>
+    <p>Use only for unchanged backups. Preview skips content checks, so different files with the same name and size count as a match.</p>
+    <div class="modal-actions">
+      <button class="btn btn-primary" type="submit">Preview moves</button>
+    </div>
+  </form>
+</section>
+<p id="backup-status" role="status"></p>
+<div id="backup-scans"></div>
+<progress id="backup-progress" aria-label="Backup progress" hidden></progress>
+<p class="path" id="backup-file"></p>
+<section class="panel" id="backup-preview" hidden>
+  <h2>Proposed moves</h2>
+  <p>Click the first folder to keep in a source path. The change applies to all files under that folder in this source. Choosing a parent replaces choices beneath it.</p>
+  <div class="toolbar-actions">
+    <button type="button" class="btn" id="backup-reset" disabled>Reset folder choices</button>
+  </div>
+  <div id="backup-table"></div>
+  <p>Moving removes the listed files from their sources.</p>
+  <label>
+    <input type="checkbox" id="backup-verify" checked aria-describedby="backup-verify-hint" />
+    Verify cross-drive copies with BLAKE3 hashes
+  </label>
+  <p id="backup-verify-hint" class="hint">Turn this off for a faster size check before source removal. A size check cannot detect corruption that leaves the file length unchanged.</p>
+  <div class="modal-actions">
+    <button type="button" class="btn btn-primary" id="backup-move"></button>
+  </div>
+</section>
+<ul id="backup-errors"></ul>
+<section class="panel" id="backup-skips" hidden>
+  <h3 id="backup-skip-count"></h3>
+  <p>These paths could not be checked or moved. Files in skipped authority folders may appear missing.</p>
+  <ul id="backup-skip-list"></ul>
+</section>
+<dialog id="backup-delete" aria-labelledby="backup-delete-title">
+  <h2 id="backup-delete-title">Delete source folder?</h2>
+  <label class="field">
+    <span>Folder to remove</span>
+    <select id="backup-folder"></select>
+  </label>
+  <p class="path" id="backup-folder-path"></p>
+  <p id="backup-inventory" role="status"></p>
+  <p>This removes the folder and <strong>everything inside it</strong>, including hidden files and files missing from the table. The comparison will refresh.</p>
+  <label><input type="checkbox" id="backup-permanent" /> Delete permanently instead of using Trash. This cannot be undone.</label>
+  <div class="modal-actions">
+    <button class="btn" id="backup-cancel" type="button" autofocus>Cancel</button>
+    <button class="btn btn-danger" id="backup-remove" type="button" disabled>Move to Trash</button>
+  </div>
+</dialog>
+<script src="/static/backups.js?v=6"></script>
+{% endblock %}
