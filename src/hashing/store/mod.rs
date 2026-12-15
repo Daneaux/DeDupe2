@@ -5,8 +5,11 @@
 //! Integers that are `u64` in Rust (sizes, file ids, device ids) are
 //! stored bit-for-bit as SQLite's signed 64-bit integers.
 
+mod archive;
 mod schema;
 mod share;
+mod volumes;
+pub use volumes::VolumeSummary;
 #[cfg(test)]
 mod tests;
 
@@ -582,7 +585,7 @@ fn same_picture(conn: &Connection, a: ContentId, b: ContentId) -> Result<bool> {
 
 /// The proof rule on two content rows (BLAKE3 decides when both sides
 /// have it, the legacy seahash otherwise).
-fn contents_same_picture(a: &ContentRow, b: &ContentRow) -> bool {
+pub(crate) fn contents_same_picture(a: &ContentRow, b: &ContentRow) -> bool {
     if a.id == b.id {
         return true;
     }
@@ -945,7 +948,15 @@ impl Store {
     /// `unreadable`).
     pub fn set_shallow(&self, location: LocationId, record: &ShallowRecord) -> Result<()> {
         self.write(|tx| {
-            require_location(tx, location)?;
+            let row = require_location(tx, location)?;
+            // A forced refresh can expose changes even with identical size and mtime.
+            if row.shallow.is_some_and(|old| old.hash != record.hash) {
+                tx.execute(
+                    "UPDATE locations SET content_id=NULL, decoded=NULL, date_known=0,
+                     capture_date=NULL WHERE id=?1",
+                    [location],
+                )?;
+            }
             tx.execute(
                 "UPDATE locations SET shallow_hash = ?2, shallow_decoded = ?3, \
                  unreadable = NULL WHERE id = ?1",
@@ -973,8 +984,16 @@ impl Store {
     /// location's shallow record and clears `unreadable`.
     pub fn set_full(&self, location: LocationId, record: &FullRecord) -> Result<ContentId> {
         self.write(|tx| {
-            require_location(tx, location)?;
+            let row = require_location(tx, location)?;
             let content = upsert_full(tx, record)?;
+            if row.content.is_some_and(|old| old != content)
+                || row.shallow.is_some_and(|old| old.hash != record.shallow.hash)
+            {
+                tx.execute(
+                    "UPDATE locations SET decoded=NULL, date_known=0, capture_date=NULL WHERE id=?1",
+                    [location],
+                )?;
+            }
             tx.execute(
                 "UPDATE locations SET content_id = ?2, shallow_hash = ?3, \
                  shallow_decoded = ?4, unreadable = NULL WHERE id = ?1",
@@ -1134,7 +1153,7 @@ impl Store {
         let sql = format!(
             "SELECT count(*), count(l.shallow_hash), count(l.content_id), \
              coalesce(sum(l.date_known), 0), count(l.decoded) \
-             FROM locations l WHERE {UNDER} AND l.state <> 'deleted'"
+             FROM locations l WHERE {UNDER} AND l.state IN ('present', 'purgatory')"
         );
         let counts = conn.query_row(&sql, under_params(volume, prefix), |r| {
             let n = |i: usize| r.get::<_, i64>(i).map(|v| v as usize);
@@ -1154,17 +1173,19 @@ impl Store {
     /// Returns how many were cleared: live locations that had any derived
     /// result (shallow, unreadable, capture date, decoded, content link).
     pub fn invalidate_under(&self, volume: &VolumeId, prefix: &str) -> Result<usize> {
-        self.write(|tx| {
-            let sql = format!(
-                "UPDATE locations AS l SET shallow_hash = NULL, shallow_decoded = NULL, \
+        self.write(|tx| Self::invalidate(tx, volume, prefix))
+    }
+
+    fn invalidate(tx: &Transaction, volume: &VolumeId, prefix: &str) -> Result<usize> {
+        let sql = format!(
+            "UPDATE locations AS l SET shallow_hash = NULL, shallow_decoded = NULL, \
                  unreadable = NULL, date_known = 0, capture_date = NULL, decoded = NULL, \
                  content_id = NULL \
                  WHERE {UNDER} AND l.state <> 'deleted' AND (l.shallow_hash IS NOT NULL \
                  OR l.unreadable IS NOT NULL OR l.date_known <> 0 OR l.decoded IS NOT NULL \
                  OR l.content_id IS NOT NULL)"
-            );
-            Ok(tx.execute(&sql, under_params(volume, prefix))?)
-        })
+        );
+        Ok(tx.execute(&sql, under_params(volume, prefix))?)
     }
 
     // ---- journal ---------------------------------------------------------
@@ -1523,7 +1544,11 @@ impl Store {
     /// Write a consistent copy of the whole database to `path`, which must
     /// not exist yet (its folder is created).
     pub fn backup_to(&self, path: &Path) -> Result<()> {
-        if path.exists() {
+        Self::snapshot(&self.lock(), path)
+    }
+
+    fn snapshot(conn: &Connection, path: &Path) -> Result<()> {
+        if path.exists() || path.is_symlink() {
             return refused(format!("{} already exists", path.display()));
         }
         if let Some(parent) = path.parent() {
@@ -1533,7 +1558,7 @@ impl Store {
         let target = path
             .to_str()
             .ok_or_else(|| StoreError::Refused(format!("{} is not UTF-8", path.display())))?;
-        self.lock().execute("VACUUM INTO ?1", [target])?;
+        conn.execute("VACUUM INTO ?1", [target])?;
         Ok(())
     }
 
@@ -1606,7 +1631,7 @@ impl Store {
             tx.execute_batch(
                 "DELETE FROM events; UPDATE locations SET keeper_id = NULL; \
                  DELETE FROM locations; DELETE FROM contents; DELETE FROM roots; \
-                 DELETE FROM legacy_imports; DELETE FROM share_imports;",
+                 DELETE FROM legacy_imports; DELETE FROM share_imports; DELETE FROM volumes;",
             )?;
             Ok(())
         })

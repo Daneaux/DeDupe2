@@ -31,7 +31,6 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/backups/status", get(status))
         .route("/backups/folder/review", post(review_folder))
         .route("/backups/folder/remove", post(remove_folder))
-        .layer(Extension(Arc::new(tokio::sync::Mutex::new(()))))
         .layer(Extension(Job::default()))
 }
 
@@ -44,6 +43,8 @@ struct Backups {
 
 #[derive(serde::Deserialize)]
 struct Folders {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     authority: String,
     sources: String,
     token: Option<String>,
@@ -67,13 +68,17 @@ impl Folders {
 type Response<T> = Result<Json<T>, (StatusCode, String)>;
 
 async fn preview(
+    State(state): State<AppState>,
     Form(form): Form<Folders>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     let layout = form.layout().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if !form.stream.unwrap_or(false) {
         return tokio::task::spawn_blocking(move || {
             let (authority, sources) = form.paths();
-            backups::preview(authority, &sources, &layout)
+            let plan =
+                backups::plan_moves(authority, &sources, &layout, form.options, &mut |_| {})?;
+            plan.record_volumes(&state.hashing, authority);
+            Ok::<_, String>(plan)
         })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -90,10 +95,19 @@ async fn preview(
             let _ = tx.blocking_send(Ok(data));
         };
         let (authority, sources) = form.paths();
-        let result = backups::plan_moves(authority, &sources, &layout, &mut |progress| {
-            send(serde_json::to_vec(&progress).unwrap());
-        })
-        .and_then(|plan| serde_json::to_vec(&plan).map_err(|e| e.to_string()));
+        let result = backups::plan_moves(
+            authority,
+            &sources,
+            &layout,
+            form.options,
+            &mut |progress| {
+                send(serde_json::to_vec(&progress).unwrap());
+            },
+        )
+        .and_then(|plan| {
+            plan.record_volumes(&state.hashing, authority);
+            serde_json::to_vec(&plan).map_err(|e| e.to_string())
+        });
         send(result.unwrap_or_else(|error| {
             serde_json::to_vec(&serde_json::json!({"error":error})).unwrap()
         }));
@@ -137,19 +151,21 @@ async fn status(Extension(job): Extension<Job>) -> Json<serde_json::Value> {
     Json(data)
 }
 
-type WriteLock = Arc<tokio::sync::Mutex<()>>;
+use super::VolumeLock as WriteLock;
 
 fn exclusive(lock: WriteLock) -> Result<tokio::sync::OwnedMutexGuard<()>, (StatusCode, String)> {
     lock.try_lock_owned().map_err(|_| {
         (
             StatusCode::CONFLICT,
-            "Another backup operation is in progress.".into(),
+            "Another backup or volume operation is in progress.".into(),
         )
     })
 }
 
 #[derive(serde::Deserialize)]
 struct FolderRequest {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     authority: PathBuf,
     sources: String,
     folder: PathBuf,
@@ -175,7 +191,13 @@ impl FolderRequest {
         for path in &mut protected {
             *path = crate::web::common::resolved_path(path);
         }
-        backups::review_removal(&self.authority, &sources, &self.folder, &protected)
+        backups::review_filtered(
+            &self.authority,
+            &sources,
+            &self.folder,
+            &protected,
+            self.options,
+        )
     }
 }
 
@@ -185,7 +207,13 @@ async fn review_folder(
 ) -> Response<backups::Removal> {
     tokio::task::spawn_blocking(move || {
         let layout = serde_json::from_str(&form.layout).map_err(|_| "Invalid folder layout.")?;
-        let plan = backups::preview(&form.authority, &parse_paths(&form.sources), &layout)?;
+        let plan = backups::plan_moves(
+            &form.authority,
+            &parse_paths(&form.sources),
+            &layout,
+            form.options,
+            &mut |_| {},
+        )?;
         if !plan.contains_folder(&form.folder, &form.token) {
             return Err("The comparison changed. Preview again before deleting.".into());
         }
@@ -258,7 +286,7 @@ async fn run(
                 &sources,
                 &layout,
                 &token,
-                &state.hashing,
+                &state.hashing.for_scan(form.options),
                 form.verify_hash.unwrap_or(true),
                 |progress| {
                     *updates.lock().unwrap() = Batch::Running { progress, started };

@@ -188,29 +188,88 @@ fn detect_file_type(path: &Path) -> Result<FileType, ImageReaderError> {
 /// - `@eaDir`: Synology's thumbnails and index data, which would otherwise
 ///   look like thousands of extra photos;
 /// - `#recycle` and `#snapshot`: Synology's recycle bin and snapshots;
-/// - `.dedupe2`: DeDupe2's own share folder (marker and hash database).
-pub const SKIPPED_DIRS: &[&str] = &["@eaDir", "#recycle", "#snapshot", ".dedupe2"];
+/// - `.dedupe2`: DeDupe2's own share folder (marker and hash database);
+/// - macOS Spotlight indexes and Trash folders.
+pub const SKIPPED_DIRS: &[&str] = &[
+    "@eaDir",
+    "#recycle",
+    "#snapshot",
+    ".dedupe2",
+    ".Spotlight-V100",
+    ".Trashes",
+    ".Trash",
+];
+
+pub(crate) fn skipped_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| SKIPPED_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name)))
+}
 
 /// Whether a walk should skip this entry and everything below it: a folder
 /// named in [`SKIPPED_DIRS`]. The walked root itself is never skipped.
 pub fn is_skipped_dir(entry: &walkdir::DirEntry) -> bool {
-    entry.depth() > 0
-        && entry.file_type().is_dir()
-        && entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| SKIPPED_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name)))
+    entry.depth() > 0 && entry.file_type().is_dir() && skipped_name(entry.file_name())
+}
+
+/// Per-scan choices. Never store these globally: scans can run concurrently.
+#[derive(Clone, Copy, Default, Debug, serde::Deserialize)]
+pub(crate) struct ScanOptions {
+    #[serde(default, deserialize_with = "scan_flag")]
+    pub refresh: bool,
+    #[serde(default, deserialize_with = "scan_flag")]
+    pub ignore_libraries: bool,
+    #[serde(default, deserialize_with = "scan_flag")]
+    pub ignore_apps: bool,
+}
+
+// Flattened URL-encoded forms supply strings for checkbox values.
+fn scan_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    match <String as serde::Deserialize>::deserialize(d)?.as_str() {
+        "true" | "on" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(serde::de::Error::custom("Invalid scan option")),
+    }
+}
+
+impl ScanOptions {
+    pub fn excludes_dir(self, dir: &Path) -> bool {
+        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let ext = dir.extension().and_then(|e| e.to_str()).unwrap_or("");
+        (self.ignore_apps && ext.eq_ignore_ascii_case("app"))
+            || (self.ignore_libraries
+                && (ext.eq_ignore_ascii_case("photoslibrary")
+                    || ext.eq_ignore_ascii_case("photolibrary")
+                    || ext.eq_ignore_ascii_case("iphotolibrary")
+                    || ext.eq_ignore_ascii_case("migratedphotolibrary")
+                    || name.eq_ignore_ascii_case("iPhoto Library")))
+    }
+
+    pub fn excludes_tree(self, path: &Path) -> bool {
+        (self.ignore_apps || self.ignore_libraries)
+            && path.ancestors().any(|p| self.excludes_dir(p))
+    }
 }
 
 /// Recursively list every supported image/video file under `dir`, sorted.
 /// The single definition of "what counts as media" for scans and transfers.
 /// Folders in [`SKIPPED_DIRS`] are not entered.
 pub fn collect_image_files(dir: &Path) -> Result<Vec<PathBuf>, ImageReaderError> {
+    collect_filtered(dir, ScanOptions::default())
+}
+
+pub(crate) fn collect_filtered(
+    dir: &Path,
+    options: ScanOptions,
+) -> Result<Vec<PathBuf>, ImageReaderError> {
     let mut out = Vec::new();
-    for entry in WalkDir::new(dir)
-        .into_iter()
-        .filter_entry(|e| !is_skipped_dir(e))
-    {
+    if options.excludes_tree(dir) {
+        return Ok(out);
+    }
+    for entry in WalkDir::new(dir).into_iter().filter_entry(|e| {
+        !is_skipped_dir(e) && !(e.file_type().is_dir() && options.excludes_dir(e.path()))
+    }) {
         // A tree can change while a long scan runs (a folder renamed or a
         // file deleted mid-walk). Skipping the unreadable entry keeps the
         // rest of the scan useful instead of aborting after minutes of work;

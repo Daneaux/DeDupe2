@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::hashing::HashService;
-use crate::image_reader::{collect_image_files, ImageReaderError};
+use crate::image_reader::ImageReaderError;
 use crate::Progress;
 
 /// One media file as discovered by a fast scan.
@@ -81,7 +81,7 @@ pub fn scan_trees(
         // A share the NAS has hashed: take its results first, so unchanged
         // files cost no reads over the network.
         hashing.use_share_results(root);
-        for path in collect_image_files(root)? {
+        for path in hashing.scan_files(root)? {
             owners.push(index);
             paths.push(path);
         }

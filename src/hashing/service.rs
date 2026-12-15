@@ -6,14 +6,18 @@
 //! stores it. A file that changes while it is being read is not stored (the
 //! next call re-reads it).
 
+use crate::image_reader::ScanOptions;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use rayon::prelude::*;
 
 use super::extract::{self, FullRecord, ShallowRecord};
-use super::identity::{FileStat, Identity, Located};
+use super::identity::{FileStat, Identity, Located, VolumeId};
 use super::store::{
     ContentId, ContentRow, DecodedRecord, LocationId, LocationRow, Store, StoreError,
 };
@@ -106,8 +110,10 @@ impl ServiceStats {
 }
 
 pub struct HashService {
-    store: Store,
-    identity: Identity,
+    store: Arc<Store>,
+    identity: Arc<Identity>,
+    pub(crate) options: ScanOptions,
+    sightings: Mutex<HashMap<VolumeId, Instant>>,
     reused: AtomicUsize,
     computed: AtomicUsize,
 }
@@ -121,8 +127,22 @@ impl HashService {
     /// root with [`Identity::with_root`] (the Synology hasher).
     pub fn with_identity(store: Store, identity: Identity) -> Self {
         Self {
-            store,
-            identity,
+            store: Arc::new(store),
+            identity: Arc::new(identity),
+            options: ScanOptions::default(),
+            sightings: Mutex::default(),
+            reused: AtomicUsize::new(0),
+            computed: AtomicUsize::new(0),
+        }
+    }
+
+    /// Share the database and mount probes, but isolate one request's options and counters.
+    pub(crate) fn for_scan(&self, options: ScanOptions) -> Self {
+        Self {
+            store: self.store.clone(),
+            identity: self.identity.clone(),
+            options,
+            sightings: Mutex::default(),
             reused: AtomicUsize::new(0),
             computed: AtomicUsize::new(0),
         }
@@ -154,14 +174,40 @@ impl HashService {
         &self.identity
     }
 
+    /// Also called for name-only scans, which create no file cache rows.
+    pub(crate) fn note_volume(&self, path: &Path) {
+        if let Ok(Some((id, root))) = self.identity.volume_root(path) {
+            if let Err(e) = self.store.record_volume(&id, &root) {
+                tracing::warn!("Cannot record volume sighting: {e}");
+            }
+        }
+    }
+
     /// `stat` the file and record it; returns where it is and its row.
     pub fn observe(&self, path: &Path) -> Result<(Located, LocationRow)> {
-        let located = self.identity.locate(path)?;
-        if !std::fs::metadata(path)?.is_file() {
-            return Err(ServiceError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("not a file: {}", path.display()),
-            )));
+        self.observe_on(path, None)
+    }
+
+    fn observe_on(
+        &self,
+        path: &Path,
+        expected: Option<&VolumeId>,
+    ) -> Result<(Located, LocationRow)> {
+        let located = self.identity.locate_file(path)?;
+        if expected.is_some_and(|volume| volume != &located.file.volume) {
+            return Err(ServiceError::Changed(path.to_owned()));
+        }
+        // Limit extra mount probes and SQLite writes during parallel scans.
+        let mut seen = self.sightings.lock().unwrap_or_else(|e| e.into_inner());
+        let update = seen
+            .get(&located.file.volume)
+            .is_none_or(|t| t.elapsed().as_secs() >= 60);
+        if update {
+            seen.insert(located.file.volume.clone(), Instant::now());
+        }
+        drop(seen);
+        if update {
+            self.note_volume(&located.path);
         }
         let row = self.store.observe(&located.file, &located.stat)?;
         Ok((located, row))
@@ -170,6 +216,10 @@ impl HashService {
     /// The shallow stage: the stored result, or headers + 64 KB read now.
     pub fn shallow(&self, path: &Path) -> Result<Shallow> {
         let (located, row) = self.observe(path)?;
+        self.shallow_observed(located, row)
+    }
+
+    fn shallow_observed(&self, located: Located, row: LocationRow) -> Result<Shallow> {
         if let Some(record) = row.shallow {
             self.count(true);
             return Ok(Shallow {
@@ -182,7 +232,11 @@ impl HashService {
         if let Some(why) = row.unreadable {
             return Err(ServiceError::Unreadable(why));
         }
-        let record = match guarded(|| extract::shallow(path)) {
+        self.read_shallow(located, row)
+    }
+
+    fn read_shallow(&self, located: Located, row: LocationRow) -> Result<Shallow> {
+        let record = match guarded(|| extract::shallow(&located.path)) {
             Ok(record) => record,
             Err(e) => return Err(self.unreadable(&row, e)),
         };
@@ -214,7 +268,30 @@ impl HashService {
         if let Some(why) = row.unreadable {
             return Err(ServiceError::Unreadable(why));
         }
-        let record: FullRecord = match guarded(|| extract::full(path)) {
+        self.read_full(located, row)
+    }
+
+    /// Quick refresh reuses unchanged files. All modes retry read errors.
+    pub(crate) fn refresh_file(
+        &self,
+        path: &Path,
+        volume: &VolumeId,
+        mode: super::volumes::Mode,
+    ) -> Result<()> {
+        let (located, row) = self.observe_on(path, Some(volume))?;
+        use super::volumes::Mode;
+        match mode {
+            Mode::Refresh if row.shallow.is_some() && row.unreadable.is_none() => {
+                self.count(true);
+                Ok(())
+            }
+            Mode::Deep => self.read_full(located, row).map(drop),
+            _ => self.read_shallow(located, row).map(drop),
+        }
+    }
+
+    fn read_full(&self, located: Located, row: LocationRow) -> Result<Full> {
+        let record: FullRecord = match guarded(|| extract::full(&located.path)) {
             Ok(record) => record,
             Err(e) => return Err(self.unreadable(&row, e)),
         };
@@ -346,14 +423,39 @@ impl HashService {
     /// newer decoder gets another chance).
     pub fn decoded(&self, path: &Path) -> Result<Option<DecodedRecord>> {
         let (located, row) = self.observe(path)?;
+        self.decoded_observed(&located, &row)
+    }
+
+    /// Similar needs both signatures and the size. Use one stat and cache
+    /// lookup, retaining a usable visual fingerprint if the shallow read fails.
+    pub(crate) fn similar_features(
+        &self,
+        path: &Path,
+    ) -> Option<(DecodedRecord, u64, Option<ShallowRecord>)> {
+        let (located, row) = self.observe(path).ok()?;
+        let decoded = self.decoded_observed(&located, &row).ok()??;
+        let size = located.stat.size;
+        let shallow = self
+            .shallow_observed(located, row)
+            .ok()
+            .map(|s| s.record)
+            .filter(|r| r.decoded);
+        Some((decoded, size, shallow))
+    }
+
+    fn decoded_observed(
+        &self,
+        located: &Located,
+        row: &LocationRow,
+    ) -> Result<Option<DecodedRecord>> {
         if let Some(decoded) = row.decoded {
             self.count(true);
             return Ok(Some(decoded));
         }
-        let Some(record) = decode(path) else {
+        let Some(record) = decode(&located.path) else {
             return Ok(None);
         };
-        self.ensure_unchanged(&located)?;
+        self.ensure_unchanged(located)?;
         self.store.set_decoded(row.id, &record)?;
         self.count(false);
         Ok(Some(record))

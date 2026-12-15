@@ -27,6 +27,7 @@ mod purgatory;
 mod rehome;
 pub(crate) mod safe_fs;
 mod similar;
+pub(crate) mod similar_review;
 #[cfg(test)]
 mod test_support;
 mod transfer;

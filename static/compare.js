@@ -11,6 +11,38 @@
   const result = pick("result");
 
   let phaseLabel = "Working";
+  const stages = document.getElementById("similar-stages");
+  const stageList = document.getElementById("similar-stage-list");
+  const rows = new Map();
+
+  function showStage({ label, done, total }) {
+    if (!stages) return;
+    progress.hidden = true;
+    stages.hidden = false;
+    if (!rows.has(label)) {
+      const row = document.createElement("div");
+      row.className = "similar-stage";
+      const name = document.createElement("span");
+      name.textContent = label;
+      const count = document.createElement("span");
+      const bar = document.createElement("progress");
+      bar.setAttribute("aria-label", label);
+      row.append(name, count, bar);
+      stageList.append(row);
+      rows.set(label, { row, bar, count });
+    }
+    const { row, bar, count } = rows.get(label);
+    if (total === null) {
+      count.textContent = "Working…";
+      return;
+    }
+    const complete = done === total;
+    row.classList.toggle("complete", complete);
+    bar.max = total || 1;
+    bar.value = total ? done : 1;
+    count.textContent = total === 0 ? "No files" :
+      (complete ? "Done · " : "") + done.toLocaleString() + " / " + total.toLocaleString();
+  }
 
   // Compact "…/parent/leaf" form of a path for progress labels.
   function shortPath(value) {
@@ -35,7 +67,9 @@
     }
     const body = data.join("\n");
 
-    if (event === "progress") {
+    if (event === "stage") {
+      showStage(JSON.parse(body));
+    } else if (event === "progress") {
       const parts = body.split(" ");
       const done = Number(parts[0]);
       const total = Number(parts[1]);
@@ -54,6 +88,7 @@
       // The scan just fed the cache — update the path-field hints.
       if (window.refreshCacheHints) window.refreshCacheHints();
     } else if (event === "error") {
+      progress.hidden = false;
       text.textContent = "Error: " + body;
       text.classList.add("error");
       fill.style.width = "100%";
@@ -111,10 +146,7 @@
         " vs " + candidates + " candidate tree(s)";
     } else if (form.id === "compare-deep-form") {
       url = "/compare/deep";
-      const pairs = fieldValue(form, "pairs")
-        .split("\n")
-        .filter((line) => line.trim() !== "").length;
-      phaseLabel = "Deep scan (" + pairs + " pair(s))";
+      phaseLabel = "Deep scan (" + form.dataset.pairs + " possible pairs) · files";
     } else if (form.id === "purgatory-form") {
       url = "/compare/purgatory";
       phaseLabel = "Moving from " + shortPath(fieldValue(form, "b_root"));
@@ -136,31 +168,6 @@
       const against = fieldValue(form, "compare");
       phaseLabel = "Finding similar in " + shortPath(fieldValue(form, "root")) +
         (against.trim() ? " vs " + shortPath(against) : "");
-    } else if (form.id === "similar-decide-form") {
-      const table = window.__tables && window.__tables["similar-table-matches"];
-      const rows = table ? table.getSelectedRows() : [];
-      const visible = table ? table.getRows("active").length : 0;
-      if (rows.length === 0) {
-        e.preventDefault();
-        text.textContent =
-          visible === 0
-            ? "Error: no rows match the current filter."
-            : "Error: tick at least one row (Use column) first.";
-        text.classList.add("error");
-        progress.hidden = false;
-        return;
-      }
-      const lines = rows.map((row) => {
-        const data = row.getData();
-        return data.a + "\t" + data.b + "\t" + (data.action || "take_bigger");
-      });
-      const hidden = form.querySelector('input[name="decisions"]');
-      if (hidden) hidden.value = lines.join("\n");
-      url = "/similar/decide";
-      phaseLabel = "Applying " + rows.length + " decision(s)";
-    } else if (form.id === "similar-swap-form") {
-      url = "/similar/swap";
-      phaseLabel = "Swapping better copies into " + shortPath(fieldValue(form, "a_root"));
     } else if (form.id === "verify-form") {
       url = "/verify/run";
       phaseLabel = "Verifying " + shortPath(fieldValue(form, "root"));
@@ -171,6 +178,16 @@
     if (!url) return;
     e.preventDefault();
 
+    const scanButton = form.id === "similar-form" && form.querySelector('button[type="submit"]');
+    if (scanButton) {
+      if (scanButton.disabled) return;
+      scanButton.disabled = true;
+      rows.clear();
+      stageList.replaceChildren();
+      stages.hidden = true;
+    } else if (stages) {
+      stages.hidden = true;
+    }
     progress.hidden = false;
     fill.style.width = "0%";
     text.textContent = "Working…";
@@ -190,7 +207,10 @@
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = "";
+      // A large result can span thousands of chunks. Search each chunk
+      // once and join the event only when its blank line arrives.
+      const parts = [];
+      let trailingNewline = false;
       let terminal = false;
       const onEvent = function (raw) {
         if (/^event:\s*(done|error)\s*$/m.test(raw)) terminal = true;
@@ -199,22 +219,32 @@
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buffer.indexOf("\n\n")) !== -1) {
-          const raw = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          onEvent(raw);
+        let chunk = decoder.decode(value, { stream: true });
+        if (trailingNewline) chunk = "\n" + chunk;
+        let start = 0;
+        for (let end; (end = chunk.indexOf("\n\n", start)) !== -1; start = end + 2) {
+          parts.push(chunk.slice(start, end));
+          onEvent(parts.join(""));
+          parts.length = 0;
         }
+        trailingNewline = start < chunk.length && chunk.endsWith("\n");
+        if (start < chunk.length) parts.push(chunk.slice(start, trailingNewline ? -1 : undefined));
       }
       // A stream that ends without done/error means the worker died (panic)
       // or the connection dropped — never leave the UI on "Working…".
       if (!terminal) {
+        progress.hidden = false;
         text.textContent =
           "Error: the scan stopped before finishing — check the server console for a panic.";
         text.classList.add("error");
         fill.style.width = "100%";
       }
+    }).catch((err) => {
+      progress.hidden = false;
+      text.textContent = "Error: " + err.message;
+      text.classList.add("error");
+    }).finally(() => {
+      if (scanButton) scanButton.disabled = false;
     });
   });
 })();
@@ -561,42 +591,161 @@ let initSimilarTables = function () {};
     return deltaText(copy, keep);
   }
 
-  function actionFormatter(cell) {
-    const select = document.createElement("select");
-    select.className = "row-action";
-    for (const [value, label] of [
-      ["take_bigger", "3 · take bigger (suggested)"],
-      ["keep_both", "1 · keep both (move B into A)"],
-      ["purgatory_both", "2 · keep neither (both → purgatory)"],
-    ]) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = label;
-      select.appendChild(option);
-    }
-    select.value = cell.getValue() || "take_bigger";
-    select.addEventListener("change", () => {
-      cell.getRow().update({ action: select.value });
-    });
-    return select;
-  }
+  function reviewControls(form) {
+    const get = (id) => document.getElementById(id);
+    const selected = { similar: new Set(), exact: new Set() };
+    const submit = form.querySelector("button");
+    const dialog = get("similar-review");
+    const status = get("review-status");
+    const summary = get("review-summary");
+    const list = get("review-list");
+    const confirm = get("review-confirm");
+    const back = get("review-back");
+    const more = get("review-more");
+    let selection, plan, shown, applying = false, finished = false;
 
-  function destinationFormatter(cell) {
-    const data = cell.getData();
-    const formatInput = document.getElementById("similar-decide-format");
-    const rootInput = document.querySelector(
-      '#similar-decide-form input[name="a_root"]'
-    );
-    const computed = computeDestination(
-      data.b || "",
-      data.date || "unknown",
-      formatInput ? formatInput.value : "YYYY/MM-DD <folder description>",
-      rootInput ? rootInput.value : ""
-    );
-    const span = document.createElement("span");
-    span.className = computed ? "path" : "muted";
-    span.textContent = computed || "no EXIF date";
-    return span;
+    const filtered = {};
+    function include(key, rows) {
+      const set = key === "dups" ? selected.exact : selected.similar;
+      const all = get("select-" + key);
+      const clear = get("clear-" + key);
+      const boxes = new WeakMap();
+      rows.forEach((row, i) => { row.index = i; });
+      function update() {
+        get("selected-" + key).textContent = set.size + " selected";
+        clear.disabled = !set.size;
+        const n = selected.similar.size + selected.exact.size;
+        get("similar-total").textContent = n + (n === 1 ? " pair selected" : " pairs selected");
+        submit.disabled = !n;
+      }
+      function toggle(row, checked) {
+        if (checked) set.add(row.index);
+        else set.delete(row.index);
+        const box = boxes.get(row);
+        if (box) box.checked = checked;
+      }
+      filtered[key] = (visible) => {
+        all.textContent = "Select all " + visible.length + " filtered (all pages)";
+        if (!set.size) return;
+        const active = new Set(visible.map(row => row.getData().index));
+        for (const i of set) if (!active.has(i)) toggle(rows[i], false);
+        update();
+      };
+      all.onclick = () => {
+        for (const row of tables["similar-table-" + key].getRows("active")) toggle(row.getData(), true);
+        update();
+      };
+      clear.onclick = () => {
+        for (const i of set) toggle(rows[i], false);
+        update();
+      };
+      return {
+        title: "Include", field: "include", width: 88, hozAlign: "center", headerSort: false,
+        formatter(cell) {
+          const row = cell.getData();
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.checked = set.has(row.index);
+          box.setAttribute("aria-label", "Include in review — " + (row.b || row.path || row.candidate));
+          boxes.set(row, box);
+          box.onchange = () => { toggle(row, box.checked); update(); };
+          return box;
+        }
+      };
+    }
+    async function post(url, body) {
+      const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (!response.ok) throw new Error(await response.text());
+      return response;
+    }
+    function showMore() {
+      const end = Math.min(shown + 100, plan.moves.length);
+      while (shown < end) {
+        const move = plan.moves[shown++];
+        const item = document.createElement("li");
+        item.textContent = move.home ? "Upgrade home (A)" : move.keeper ? "Exact copy to purgatory" : "To purgatory";
+        for (const path of ["From  " + move.from, "To  " + move.to]) {
+          const line = document.createElement("span");
+          line.textContent = path;
+          item.appendChild(line);
+        }
+        list.appendChild(item);
+      }
+      more.hidden = shown === plan.moves.length;
+    }
+    more.onclick = showMore;
+    dialog.oncancel = (e) => { if (applying) e.preventDefault(); };
+    back.onclick = () => dialog.close();
+    dialog.onclose = () => {
+      if (finished) {
+        const result = get("similar-result");
+        const receipt = document.createElement("section");
+        receipt.className = "panel";
+        receipt.append(status, summary, list, more);
+        result.replaceChildren(receipt);
+        receipt.scrollIntoView();
+      }
+    };
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (submit.disabled || dialog.open) return;
+      selection = { scan_id: form.dataset.scan, purgatory: form.elements.purgatory.value.trim(),
+        similar: [...selected.similar], exact: [...selected.exact] };
+      list.replaceChildren();
+      shown = 0;
+      more.hidden = confirm.hidden = true;
+      summary.textContent = "";
+      status.textContent = "Checking files and destinations…";
+      dialog.showModal();
+      const current = selection;
+      try {
+        const response = await post("/similar/review", selection);
+        const data = await response.json();
+        if (selection !== current || !dialog.open) return;
+        plan = data;
+        const home = plan.moves.filter(m => m.home).length;
+        status.textContent = home + " to home (A) · " + (plan.moves.length - home) + " to purgatory · No permanent deletions";
+        summary.textContent = plan.shared ? "Several pairs share an original. Each group keeps its highest-ranked selected version at home." : "";
+        showMore();
+        confirm.textContent = "Confirm " + plan.moves.length + (plan.moves.length === 1 ? " move" : " moves");
+        confirm.hidden = false;
+      } catch (err) { if (current === selection) status.textContent = err.message; }
+    };
+    confirm.onclick = async () => {
+      if (applying || !plan) return;
+      applying = true;
+      back.disabled = true;
+      confirm.hidden = true;
+      status.textContent = "Rechecking the reviewed plan…";
+      try {
+        const res = await post("/similar/apply", { selection, token: plan.token });
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+        let pending = "";
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) throw new Error("Connection closed.");
+          const lines = (pending + chunk.value).split("\n");
+          pending = lines.pop();
+          for (const line of lines) {
+            const info = JSON.parse(line);
+            status.textContent = "Moved " + info.done + " of " + plan.moves.length + " files.";
+            if (info.finished) {
+              if (info.error) status.textContent += " Stopped before completing move " + (info.done + 1) + ". " + info.error;
+              return;
+            }
+          }
+        }
+      } catch (err) {
+        status.textContent = "Cannot verify completion. Check both locations before retrying. " + err.message;
+      } finally {
+        finished = true;
+        applying = back.disabled = false;
+        get("review-title").textContent = "Move report";
+        summary.textContent = "Reviewed moves in execution order. Run Find similar again for current results.";
+        back.textContent = "Close report";
+      }
+    };
+    return { include, filtered };
   }
 
   const PATH_FIELDS = ["path", "keeper", "candidate", "a", "b"];
@@ -651,6 +800,7 @@ let initSimilarTables = function () {};
       sync();
     }
     table.on("dataFiltered", (filters, rows) => {
+      if (spec.filtered) spec.filtered(rows);
       if (count) count.textContent = "showing " + rows.length + " row(s)";
     });
 
@@ -773,32 +923,33 @@ let initSimilarTables = function () {};
     const dups = payload("similar-dups-data");
     const groups = payload("similar-rows-data");
     const matches = payload("similar-matches-data");
-    if (!dups && !groups && !matches) return;
-    if (dups) {
+    const form = document.getElementById("similar-review-form");
+    if (!form) return;
+    const review = reviewControls(form);
+    if (dups && dups.length) {
       makeTable({
         id: "similar-table-dups",
+        filtered: rows => review.filtered.dups(rows),
         columns: [
-          { title: "Keep (biggest file)", field: "keeper", minWidth: 220, formatter: pathFormatter },
-          { title: "Exact copy", field: "path", minWidth: 220, formatter: pathFormatter },
+          review.include("dups", dups),
+          { title: "Original", field: "keeper", minWidth: 220, formatter: pathFormatter },
+          { title: "Copy to purgatory", field: "path", minWidth: 220, formatter: pathFormatter },
         ],
         rows: dups,
         filter: "similar-filter-dups",
         count: "similar-count-dups",
       });
     }
-    if (groups) {
+    if (groups && groups.length) {
       makeTable({
         id: "similar-table-rows",
+        filtered: rows => review.filtered.rows(rows),
         columns: [
+          review.include("rows", groups),
+          { title: "Suggestion", field: "suggestion", width: 205, formatter: () => "Keep left · right → purgatory" },
           { title: "Preview", field: "preview", width: 440, headerSort: false, formatter: previewFormatter },
           { title: "Keep (biggest file)", field: "keeper", minWidth: 220, formatter: pathFormatter },
-          { title: "Copy", field: "candidate", minWidth: 220, formatter: pathFormatter },
-          { title: "Verdict", field: "keeper", width: 90, headerSort: false, formatter: () => {
-            const span = document.createElement("span");
-            span.className = "badge badge-dirty";
-            span.textContent = "remove";
-            return span;
-          } },
+          { title: "Copy to purgatory", field: "candidate", minWidth: 220, formatter: pathFormatter },
           { title: "Distance", field: "distance", width: 90, hozAlign: "right" },
           { title: "Keep px", field: "keeper_pixels", width: 90, hozAlign: "right" },
           { title: "Copy px", field: "candidate_pixels", width: 90, hozAlign: "right" },
@@ -812,18 +963,16 @@ let initSimilarTables = function () {};
         slider: "similar-similarity-rows",
       });
     }
-    if (matches) {
+    if (matches && matches.length) {
       makeTable({
         id: "similar-table-matches",
-        selectable: true,
+        filtered: rows => review.filtered.matches(rows),
         columns: [
-          { title: "", field: "use", width: 44, hozAlign: "center", headerSort: false, formatter: "rowSelection", titleFormatter: "rowSelection" },
+          review.include("matches", matches),
+          { title: "Suggestion", field: "verdict", width: 238, formatter: badgeFormatter },
           { title: "Preview", field: "preview", width: 440, headerSort: false, formatter: previewFormatter },
-          { title: "A (kept when bigger)", field: "a", minWidth: 220, formatter: pathFormatter },
-          { title: "B", field: "b", minWidth: 220, formatter: pathFormatter },
-          { title: "Verdict", field: "verdict", minWidth: 180, formatter: badgeFormatter },
-          { title: "Action", field: "action", width: 220, headerSort: false, formatter: actionFormatter },
-          { title: "Destination (EXIF of B)", field: "destination", minWidth: 220, headerSort: false, formatter: destinationFormatter },
+          { title: "Home (A)", field: "a", minWidth: 220, formatter: pathFormatter },
+          { title: "Source (B)", field: "b", minWidth: 220, formatter: pathFormatter },
           { title: "Distance", field: "distance", width: 90, hozAlign: "right" },
           { title: "A px", field: "a_pixels", width: 90, hozAlign: "right" },
           { title: "B px", field: "b_pixels", width: 90, hozAlign: "right" },
@@ -831,21 +980,13 @@ let initSimilarTables = function () {};
           { title: "B size", field: "b_bytes", width: 100, hozAlign: "right", formatter: (c) => bytesFmt(c.getValue()) },
           { title: "Size Δ", field: "b_bytes", width: 140, hozAlign: "right", formatter: deltaFormatter },
         ],
-        rows: matches.map((row) => ({ ...row, action: "take_bigger" })),
+        rows: matches,
         filter: "similar-filter-matches",
         count: "similar-count-matches",
         slider: "similar-similarity-matches",
       });
     }
   };
-
-  // Live destination recompute when the decide format changes.
-  document.addEventListener("input", function (e) {
-    if (e.target && e.target.id === "similar-decide-format") {
-      const table = tables["similar-table-matches"];
-      if (table) table.getRows().forEach((row) => row.reformat());
-    }
-  });
 
   initCompareTables();
   initSimilarTables();

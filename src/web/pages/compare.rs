@@ -1,29 +1,65 @@
 //! Compare tab: two-tree comparison and the deep (full-content) confirmation pass.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use askama::Template;
 use axum::extract::{Form, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Extension, Router};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
-use crate::scanner::compare::{compare_folders, deep_scan_pairs, Comparison, DupPair};
+use crate::scanner::compare::{
+    compare_folders, deep_scan_groups, deep_scan_pairs, Comparison, DupPair, DuplicateGroup,
+};
 use crate::web::common::{
     parse_paths, require_dir, require_disjoint_trees, sse_stream, to_string, DupRowView, Msg,
     PathRowView, DEFAULT_FORMAT,
 };
 use crate::web::AppState;
 
+// Keep recent comparisons per app. The browser submits only an ID, never
+// the cross product of all paths sharing a shallow hash.
+struct Candidates {
+    groups: Vec<DuplicateGroup>,
+    originals: String,
+}
+
+#[derive(Default, Clone)]
+struct Comparisons(Arc<Mutex<VecDeque<(String, Arc<Candidates>)>>>);
+
+impl Comparisons {
+    fn save(&self, candidates: Candidates) -> String {
+        let id = crate::hashing::moves::new_run("compare");
+        let mut recent = self.0.lock().unwrap();
+        recent.push_front((id.clone(), Arc::new(candidates)));
+        recent.truncate(3);
+        id
+    }
+    fn get(&self, id: &str) -> Option<Arc<Candidates>> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, data)| data.clone())
+    }
+}
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/compare", get(compare_form))
         .route("/compare/run", post(compare_run))
-        .route("/compare/deep", post(compare_deep))
+        .route(
+            "/compare/deep",
+            post(compare_deep).layer(super::large_compare_form()),
+        )
+        .layer(Extension(Comparisons::default()))
 }
 
 #[derive(Template)]
@@ -48,7 +84,8 @@ struct CompareResultTemplate {
     a_only_count: usize,
     b_only_count: usize,
     dup_total: usize,
-    dup_pairs_all: String,
+    comparison_id: String,
+    pair_count: usize,
     unreadable_count: usize,
     /// Unreadable files sitting in a date-named folder: still placeable, so
     /// they are folded into the originals list (dated by folder proxy).
@@ -58,7 +95,10 @@ struct CompareResultTemplate {
 
 #[derive(serde::Deserialize)]
 struct DeepForm {
+    comparison_id: Option<String>,
+    #[serde(default)]
     pairs: String,
+    #[serde(default)]
     originals: String,
     destination: Option<String>,
     format: Option<String>,
@@ -92,6 +132,8 @@ struct DeepPairView {
 
 #[derive(serde::Deserialize)]
 struct CompareForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     a: String,
     b: String,
 }
@@ -105,6 +147,7 @@ async fn compare_form() -> CompareFormTemplate {
 
 async fn compare_run(
     State(state): State<AppState>,
+    Extension(recent): Extension<Comparisons>,
     Form(form): Form<CompareForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let a_str = form.a.trim().to_string();
@@ -123,21 +166,23 @@ async fn compare_run(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         tracing::info!("compare scan: {} vs {}", a.display(), b.display());
-        let before = state.hashing.stats();
-        match compare_folders(&a, &b, &state.hashing, &progress) {
+        let before = hashing.stats();
+        match compare_folders(&a, &b, &hashing, &progress) {
             Ok(cmp) => {
                 tracing::info!(
                     "compare scan finished: {} duplicates, {} originals",
                     cmp.duplicates.len(),
                     cmp.b_only.len()
                 );
-                let after = state.hashing.stats();
+                let after = hashing.stats();
                 let html = render_compare(
-                    &cmp,
+                    cmp,
+                    &recent,
                     &a_str,
                     &b_str,
                     after.reused.saturating_sub(before.reused),
@@ -156,8 +201,23 @@ async fn compare_run(
 
 async fn compare_deep(
     State(state): State<AppState>,
+    Extension(recent): Extension<Comparisons>,
     Form(form): Form<DeepForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
+    let saved = form
+        .comparison_id
+        .as_deref()
+        .map(|id| {
+            recent.get(id).ok_or_else(|| {
+                (
+                    StatusCode::GONE,
+                    "Comparison expired. Run Compare Folders again before deep scanning."
+                        .to_string(),
+                )
+            })
+        })
+        .transpose()?;
+    // Compatibility with forms rendered by older servers.
     let mut pairs = Vec::new();
     for line in form.pairs.lines() {
         let line = line.trim();
@@ -174,7 +234,7 @@ async fn compare_deep(
             });
         }
     }
-    if pairs.is_empty() {
+    if pairs.is_empty() && saved.as_ref().is_none_or(|c| c.groups.is_empty()) {
         return Err((StatusCode::BAD_REQUEST, "no duplicate pairs to scan".into()));
     }
 
@@ -198,37 +258,45 @@ async fn compare_deep(
         .unwrap_or_default()
         .to_string();
 
-    tracing::info!("deep scan request: {} pairs", pairs.len());
-    tracing::debug!("deep pairs:\n{}", form.pairs);
-
     let (tx, rx) = mpsc::unbounded_channel::<Msg>();
     let progress_tx = tx.clone();
     let done_tx = tx.clone();
-    let originals_input = form.originals.clone();
 
     tokio::task::spawn_blocking(move || {
+        let last = Mutex::new((0, std::time::Instant::now()));
         let progress = move |done: usize, total: usize| {
-            let _ = progress_tx.send(Msg::Progress(done, total));
+            let mut prev = last.lock().unwrap();
+            if done == 0
+                || (done > prev.0 && (done == total || prev.1.elapsed().as_millis() >= 150))
+            {
+                *prev = (done, std::time::Instant::now());
+                let _ = progress_tx.send(Msg::Progress(done, total));
+            }
         };
-        progress(0, pairs.len());
         let before = state.hashing.stats();
-        let outcome = deep_scan_pairs(&pairs, &state.hashing, &progress);
+        let (outcome, originals_input) = if let Some(candidates) = &saved {
+            (
+                deep_scan_groups(&candidates.groups, &state.hashing, &progress),
+                &candidates.originals,
+            )
+        } else {
+            (
+                deep_scan_pairs(&pairs, &state.hashing, &progress),
+                &form.originals,
+            )
+        };
         let after = state.hashing.stats();
         let cache_reused = after.reused.saturating_sub(before.reused);
         let cache_computed = after.computed.saturating_sub(before.computed);
 
         // False positives (b side) join the originals list.
-        let mut originals: Vec<String> = parse_paths(&originals_input)
+        let mut originals: Vec<String> = parse_paths(originals_input)
             .into_iter()
             .map(|p| to_string(&p))
             .collect();
-        for pair in &outcome.removed {
-            let b = to_string(&pair.b);
-            if !originals.contains(&b) {
-                originals.push(b);
-            }
-        }
+        originals.extend(outcome.removed.iter().map(|pair| to_string(&pair.b)));
         originals.sort();
+        originals.dedup();
         let originals_input = originals.join("\n");
         let valid_count = originals.len();
 
@@ -269,6 +337,7 @@ fn render_deep_scan(
     let removed: Vec<DeepPairView> = outcome
         .removed
         .iter()
+        .take(500)
         .map(|p| DeepPairView {
             a: to_string(&p.a),
             b: to_string(&p.b),
@@ -287,7 +356,7 @@ fn render_deep_scan(
         cache_reused: ctx.cache_reused,
         cache_computed: ctx.cache_computed,
         checked: outcome.checked,
-        kept: outcome.kept,
+        kept: outcome.confirmed.len(),
         covered: outcome.covered,
         removed_count: outcome.removed.len(),
         removed,
@@ -303,7 +372,8 @@ fn render_deep_scan(
 }
 
 fn render_compare(
-    cmp: &Comparison,
+    cmp: Comparison,
+    recent: &Comparisons,
     a: &str,
     b: &str,
     cache_reused: usize,
@@ -313,31 +383,20 @@ fn render_compare(
     for g in &cmp.duplicates {
         for p in &g.a {
             dup_rows.push(DupRowView {
-                tree: "A".into(),
+                tree: "A",
                 path: to_string(p),
             });
         }
         for p in &g.b {
             dup_rows.push(DupRowView {
-                tree: "B".into(),
+                tree: "B",
                 path: to_string(p),
             });
         }
     }
     let dup_total = dup_rows.len();
 
-    let dup_pairs_all: Vec<String> = cmp
-        .duplicates
-        .iter()
-        .flat_map(|g| {
-            g.a.iter()
-                .flat_map(|a| g.b.iter().map(move |b| (to_string(a), to_string(b))))
-                .collect::<Vec<_>>()
-        })
-        .map(|(a, b)| format!("{a}\t{b}"))
-        .collect();
-    let dup_pairs_all = dup_pairs_all.join("\n");
-
+    let pair_count = cmp.duplicates.iter().map(|g| g.a.len() * g.b.len()).sum();
     let a_rows: Vec<PathRowView> = cmp
         .a_only
         .iter()
@@ -356,13 +415,8 @@ fn render_compare(
         .unwrap_or_else(|_| "[]".into());
     let b_json = serde_json::to_string(&b_rows.iter().map(|r| &r.path).collect::<Vec<_>>())
         .unwrap_or_else(|_| "[]".into());
-    let dup_json = serde_json::to_string(
-        &dup_rows
-            .iter()
-            .map(|r| serde_json::json!({ "tree": r.tree, "path": r.path }))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_else(|_| "[]".into());
+    let dup_json = serde_json::to_string(&dup_rows).unwrap_or_else(|_| "[]".into());
+    drop(dup_rows);
 
     let unreadable_all: Vec<String> = cmp.unreadable.iter().map(to_string).collect();
     let unreadable_json = serde_json::to_string(&unreadable_all).unwrap_or_else(|_| "[]".into());
@@ -391,7 +445,15 @@ fn render_compare(
         a_only_count: cmp.a_only.len(),
         b_only_count: cmp.b_only.len(),
         dup_total,
-        dup_pairs_all,
+        pair_count,
+        comparison_id: if pair_count == 0 {
+            String::new()
+        } else {
+            recent.save(Candidates {
+                groups: cmp.duplicates,
+                originals: originals_all.clone(),
+            })
+        },
         unreadable_count: cmp.unreadable.len(),
         unreadable_dated_count,
         originals_all,

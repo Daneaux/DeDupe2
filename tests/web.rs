@@ -242,7 +242,38 @@ async fn deep_scan_suppresses_cross_rows_and_originals_when_every_b_matches() {
         std::fs::write(dir.join(n2), &v2).unwrap();
     }
 
-    // Exactly what compare_result.html posts: the full A x B cross product.
+    // The current form submits the comparison ID. Check the grouped path
+    // and the legacy A x B form against the same crossed matches.
+    let router = app();
+    let res = router
+        .clone()
+        .oneshot(form_request(
+            "/compare/run",
+            format!(
+                "a={}&b={}",
+                urlencode(&a.to_string_lossy()),
+                urlencode(&b.to_string_lossy())
+            ),
+        ))
+        .await
+        .unwrap();
+    let result = body_string(res.into_body()).await;
+    let id = result
+        .split_once("name=\"comparison_id\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let res = router
+        .oneshot(form_request("/compare/deep", format!("comparison_id={id}")))
+        .await
+        .unwrap();
+    let grouped = body_string(res.into_body()).await;
+    assert!(grouped.contains("4 pairs checked") && grouped.contains("2 confirmed duplicates"));
+    assert!(grouped.contains("2 shallow-only matches already covered"));
+    assert!(!grouped.contains("Removed false positives"));
+
     let pairs = [
         format!(
             "{}\t{}",
@@ -977,19 +1008,9 @@ async fn similar_tab_finds_scaled_copies_and_offers_purgatory() {
     assert!(html.contains("Similar Images"), "{html}");
     assert!(html.contains("original.jpg"), "keeper listed: {html}");
     assert!(html.contains("small.jpg"), "candidate listed: {html}");
-    assert!(
-        html.contains("Move 1 candidates to purgatory"),
-        "purgatory form offered: {html}"
-    );
-    // The purgatory form carries the candidate.
-    let marker = "name=\"files\" value=\"";
-    let start = html.find(marker).expect("files input") + marker.len();
-    let end = start + html[start..].find('"').unwrap();
-    assert!(
-        html[start..end].contains("small.jpg"),
-        "{}",
-        &html[start..end]
-    );
+    assert!(html.contains("id=\"select-rows\""), "{html}");
+    assert!(html.contains("Review selected moves"));
+    assert!(!html.contains("name=\"files\""));
 }
 
 #[tokio::test]
@@ -1034,18 +1055,9 @@ async fn similar_tab_compare_mode_matches_between_two_trees() {
     assert!(html.contains("Similar Images — A vs B"), "{html}");
     assert!(html.contains("original.jpg"), "A side listed: {html}");
     assert!(html.contains("small.jpg"), "B side listed: {html}");
-    assert!(
-        html.contains("Move 1 B copies to purgatory"),
-        "removable B copy offered: {html}"
-    );
-    let marker = "name=\"files\" value=\"";
-    let start = html.find(marker).expect("files input") + marker.len();
-    let end = start + html[start..].find('"').unwrap();
-    assert!(
-        html[start..end].contains("small.jpg"),
-        "B candidate in purgatory form: {}",
-        &html[start..end]
-    );
+    assert!(html.contains("Keep A · B → purgatory"), "{html}");
+    assert!(html.contains("Review selected moves"));
+    assert!(!html.contains("name=\"files\""));
 }
 
 #[tokio::test]
@@ -1253,8 +1265,8 @@ async fn similar_swap_replaces_worse_a_copies_with_better_b_copies() {
         .await
         .unwrap();
     let html = body_string(res.into_body()).await;
-    assert!(html.contains("swap available"), "{html}");
-    assert!(html.contains("Swap 1 better B copies into A"), "{html}");
+    assert!(html.contains("B → home · A → purgatory"), "{html}");
+    assert!(html.contains("Review selected moves"), "{html}");
 
     // Run the swap.
     let swaps = format!("{}\t{}", a_worse.display(), b_better.display());
@@ -1551,11 +1563,8 @@ async fn similar_compare_eliminates_exact_duplicates_first() {
     // The exact copy is reported as a duplicate, not as a similar match.
     assert!(html.contains("Exact duplicates"), "{html}");
     assert!(html.contains("id=\"similar-dups-data\""), "{html}");
-    assert!(html.contains("id=\"purgatory-form-dups\""), "{html}");
-    assert!(
-        html.contains("Move 1 exact B copies to purgatory"),
-        "{html}"
-    );
+    assert!(html.contains("id=\"select-dups\""));
+    assert_eq!(html.matches("name=\"purgatory\"").count(), 1);
     let marker = "id=\"similar-dups-data\" type=\"application/json\">";
     let start = html.find(marker).unwrap() + marker.len();
     let end = start + html[start..].find("</script>").unwrap();
@@ -1851,17 +1860,12 @@ async fn similar_compare_page_offers_per_row_decisions() {
         .unwrap();
     let html = body_string(res.into_body()).await;
 
-    assert!(html.contains("id=\"similar-decide-form\""), "{html}");
-    assert!(html.contains("<th>Use</th>"), "{html}");
-    assert!(html.contains("<th>Action</th>"), "{html}");
-    assert!(html.contains("Destination (EXIF of B)"), "{html}");
-    assert!(html.contains("similar-decide-format"), "{html}");
-    // The rows payload carries the B EXIF date for the destination preview.
-    let marker = "id=\"similar-matches-data\" type=\"application/json\">";
-    let start = html.find(marker).unwrap() + marker.len();
-    let end = start + html[start..].find("</script>").unwrap();
-    let payload = &html[start..end];
-    assert!(payload.contains("\"date\":\"2022-08-17"), "{payload}");
+    assert!(html.contains("id=\"similar-review-form\""), "{html}");
+    assert!(html.contains("<th>Include</th>"));
+    assert!(html.contains("Nothing moves until you confirm"));
+    assert!(html.contains("Select all filtered pairs (all pages)"));
+    assert!(!html.contains("similar-decide-form"));
+    assert!(!html.contains("similar-swap-form"));
 }
 
 /// Static consistency: the resizable-table machinery exists and the table CSS
@@ -1877,7 +1881,8 @@ fn resizable_table_machinery_is_wired() {
         js.contains("resizableColumns: true"),
         "column resizing delegated"
     );
-    assert!(js.contains("rowSelection"), "select-all header checkbox");
+    assert!(js.contains("Include in review"));
+    assert!(!js.contains("titleFormatter: \"rowSelection\""));
     assert!(js.contains("paginationSize"), "pagination");
     assert!(js.contains("persistenceID"), "column widths persisted");
     assert!(js.contains("corner-resizer"), "corner handle wired");
@@ -2595,4 +2600,235 @@ async fn backup_scan_streams_each_tree_and_skips_unreadable_entries() {
     assert_eq!(last["entries"], serde_json::json!([]));
     assert!(last["skipped"][0].as_str().unwrap().contains("private"));
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn deep_scan_392000_pairs_uses_a_small_request() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("destination");
+    let b = root.path().join("candidate");
+    let fixture = root.path().join("fixture.jpg");
+    image::RgbImage::new(8, 8).save(&fixture).unwrap();
+    // The old A x B form exceeded 64 MiB even before URL encoding.
+    for (dir, copies) in [(&a, 560), (&b, 700)] {
+        std::fs::create_dir(dir).unwrap();
+        for i in 0..copies {
+            let name = format!("{}-{i}.jpg", "photo".repeat(18));
+            std::fs::hard_link(&fixture, dir.join(name)).unwrap();
+        }
+    }
+    let router = app();
+    let compare = router
+        .clone()
+        .oneshot(form_request(
+            "/compare/run",
+            format!(
+                "a={}&b={}",
+                urlencode(&a.to_string_lossy()),
+                urlencode(&b.to_string_lossy())
+            ),
+        ))
+        .await
+        .unwrap();
+    let html = body_string(compare.into_body()).await;
+    assert!(html.contains("data-pairs=\"392000\""));
+    assert!(!html.contains("name=\"pairs\""));
+    let id = html
+        .split_once("name=\"comparison_id\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let body = format!(
+        "comparison_id={id}&b={}&destination={}",
+        urlencode(&b.to_string_lossy()),
+        urlencode(&a.to_string_lossy())
+    );
+    assert!(body.len() < 1024);
+    let deep = router
+        .oneshot(form_request("/compare/deep", body))
+        .await
+        .unwrap();
+    assert_eq!(deep.status(), StatusCode::OK);
+    let result = body_string(deep.into_body()).await;
+    assert!(result.contains("392000 pairs checked"));
+    assert!(result.contains("700 confirmed duplicates"));
+    assert!(result.contains("0 removed as false positives"));
+}
+
+#[tokio::test]
+async fn expired_comparison_asks_for_a_new_scan() {
+    let res = app()
+        .oneshot(form_request("/compare/deep", "comparison_id=old".into()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::GONE);
+    assert!(body_string(res.into_body())
+        .await
+        .contains("Run Compare Folders again"));
+}
+
+#[tokio::test]
+async fn previous_deep_form_can_exceed_the_general_64_mib_limit() {
+    // A pre-upgrade tab still submits the expanded pairs. Use a large
+    // ignored field so this checks routing without reading any user files.
+    let mut body = String::from("pairs=&originals=&padding=");
+    body.extend(std::iter::repeat_n('x', 65 * 1024 * 1024));
+    let res = app()
+        .oneshot(form_request("/compare/deep", body))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(res.into_body())
+        .await
+        .contains("no duplicate pairs"));
+}
+
+#[tokio::test]
+async fn similar_streams_distinct_stages_and_checks_each_exact_copy_once() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let photo = a.join("one.jpg");
+    image::RgbImage::new(64, 64).save(&photo).unwrap();
+    std::fs::copy(&photo, b.join("copy.jpg")).unwrap();
+    std::fs::copy(&photo, b.join("copy2.jpg")).unwrap();
+    let router = app();
+    for cross in [true, false] {
+        let args = if cross {
+            format!(
+                "root={}&compare={}",
+                urlencode(&a.to_string_lossy()),
+                urlencode(&b.to_string_lossy())
+            )
+        } else {
+            format!("root={}", urlencode(&b.to_string_lossy()))
+        };
+        let response = router
+            .clone()
+            .oneshot(form_request("/similar/run", args))
+            .await
+            .unwrap();
+        let body = body_string(response.into_body()).await;
+        assert!(body.contains("event: done"), "{body}");
+        assert!(!body.contains("event: progress"));
+        let mut stages: Vec<(String, u64)> = Vec::new();
+        for event in body.split("\n\n") {
+            if let Some(data) = event.strip_prefix("event: stage\ndata: ") {
+                let row: serde_json::Value = serde_json::from_str(data).unwrap();
+                if row["done"] == row["total"] {
+                    stages.push((
+                        row["label"].as_str().unwrap().into(),
+                        row["done"].as_u64().unwrap(),
+                    ));
+                }
+            }
+        }
+        let mut expected = vec![
+            ("A · List media".to_string(), if cross { 1 } else { 2 }),
+            (
+                "A · Visual and shallow hashes".into(),
+                if cross { 1 } else { 2 },
+            ),
+        ];
+        if cross {
+            expected.extend([
+                ("B · List media".into(), 2),
+                ("B · Visual and shallow hashes".into(), 2),
+            ]);
+        }
+        expected.push(("Verify exact duplicates".into(), if cross { 3 } else { 2 }));
+        expected.push((
+            "Compare visual fingerprints".into(),
+            if cross { 0 } else { 1 },
+        ));
+        assert_eq!(stages, expected, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn similar_review_requires_unchanged_plan_and_handles_shared_home() {
+    use serde_json::{json, Value};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let a = root.join("home");
+    let b = root.join("source");
+    let purg = root.join("purg");
+    fs::create_dir_all(a.join("album")).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let orig = fs::read("tests/TestImages/jpg-exif-mod/image1.JPG").unwrap();
+    let small = a.join("album/photo.jpg");
+    image::load_from_memory(&orig)
+        .unwrap()
+        .resize(640, 640, image::imageops::FilterType::Lanczos3)
+        .save(&small)
+        .unwrap();
+    let old = fs::read(&small).unwrap();
+    fs::write(b.join("photo.jpg"), &orig).unwrap();
+    fs::write(b.join("second.jpg"), &orig).unwrap();
+    fs::write(b.join("exact.jpg"), &old).unwrap();
+    fs::write(b.join("unchecked.jpg"), &old).unwrap();
+    let app = app();
+    let res = app
+        .clone()
+        .oneshot(form_request(
+            "/similar/run",
+            format!("root={}&compare={}", a.display(), b.display()),
+        ))
+        .await
+        .unwrap();
+    let html = body_string(res.into_body()).await;
+    let id = html
+        .split("data-scan=\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{html}"))
+        .split('"')
+        .next()
+        .unwrap();
+    let post = |uri: &'static str, data: Value| {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap(),
+        )
+    };
+    let sel = json!({"scan_id":id,"purgatory":purg,"similar":[0,1],"exact":[0]});
+    let mut nested = sel.clone();
+    nested["purgatory"] = json!(a.join("unsafe"));
+    assert_eq!(
+        post("/similar/review", nested).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let res = post("/similar/review", sel.clone()).await.unwrap();
+    let body = body_string(res.into_body()).await;
+    let plan: Value = serde_json::from_str(&body).unwrap_or_else(|_| panic!("{body}"));
+    assert_eq!(plan["shared"], 1);
+    assert_eq!(plan["moves"].as_array().unwrap().len(), 4);
+    assert_eq!(plan["moves"][1]["home"], true);
+    assert_eq!(fs::read(&small).unwrap(), old);
+    assert!(!purg.exists());
+    let request = json!({"selection":sel,"token":plan["token"]});
+    let target = std::path::PathBuf::from(plan["moves"][1]["to"].as_str().unwrap());
+    assert_ne!(target, small);
+    fs::write(&target, b"collision").unwrap();
+    let res = post("/similar/apply", request.clone()).await.unwrap();
+    let body = body_string(res.into_body()).await;
+    assert!(body.contains("changed"), "{body}");
+    assert!(!purg.exists());
+    fs::remove_file(&target).unwrap();
+    let res = post("/similar/apply", request).await.unwrap();
+    let body = body_string(res.into_body()).await;
+    assert!(body.contains("\"done\":4"), "{body}");
+    assert_eq!(fs::read(target).unwrap(), orig);
+    assert_eq!(fs::read(purg.join("A/album/photo.jpg")).unwrap(), old);
+    assert_eq!(fs::read(purg.join("B/exact.jpg")).unwrap(), old);
+    assert!(b.join("unchecked.jpg").exists());
+    assert!(!small.exists());
 }

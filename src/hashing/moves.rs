@@ -196,6 +196,7 @@ impl HashService {
             self.store().forget(stale.id)?;
         }
 
+        let to_volume = to.volume.clone();
         let event = self.store().begin_move_with_verification(
             &MoveIntent {
                 run: run.map(str::to_string),
@@ -219,6 +220,9 @@ impl HashService {
         };
         match result {
             Ok(done) => {
+                if row.file.volume != to_volume {
+                    self.note_volume(target);
+                }
                 let recorded = std::fs::metadata(target)
                     .map_err(|e| e.to_string())
                     .and_then(|meta| {

@@ -13,15 +13,21 @@ use axum::Router;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
-use crate::exif::CreationDate;
+use crate::filemover::similar_review::{Pair, Plan, Scan};
 use crate::filemover::{apply_similar_decisions, swap_better_copies, SimilarDecision};
 use crate::scanner::similar::{
-    find_similar, find_similar_between, SimilarCompareOutcome, SimilarOutcome,
+    find_similar_between_staged, find_similar_staged, SimilarCompareOutcome, SimilarOutcome,
 };
 use crate::web::common::{
     require_dir, require_disjoint_trees, sse_stream, to_string, Msg, DEFAULT_FORMAT,
 };
+use crate::web::common::{resolved_path, trees_nested};
 use crate::web::AppState;
+use axum::{Extension, Json};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -29,6 +35,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/similar/run", post(similar_run))
         .route("/similar/decide", post(similar_decide))
         .route("/similar/swap", post(similar_swap))
+        .route("/similar/review", post(review))
+        .route("/similar/apply", post(apply))
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(Extension(Scans::default()))
 }
 
 #[derive(Template)]
@@ -40,6 +50,8 @@ struct SimilarFormTemplate {
 
 #[derive(serde::Deserialize)]
 struct SimilarForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     root: String,
     /// Optional second tree: when set, similar images are matched BETWEEN
     /// the two trees instead of within one.
@@ -65,10 +77,7 @@ struct SimilarCompareTemplate {
     rows_json: String,
     /// Full exact-duplicate rows for the client-side filter.
     duplicates_json: String,
-    duplicates_input: String,
-    candidates_input: String,
-    /// `a_path<TAB>b_path` lines for the swap form (B is the bigger file).
-    swaps_input: String,
+    scan_id: String,
 }
 
 #[derive(Template)]
@@ -81,16 +90,12 @@ struct SimilarResultTemplate {
     lossy: usize,
     group_count: usize,
     candidate_count: usize,
-    removable_count: usize,
     duplicate_count: usize,
     /// Full group rows for the client-side filter (JSON, rendered |safe).
     rows_json: String,
     /// Full exact-duplicate rows for the client-side filter.
     duplicates_json: String,
-    /// Removable candidates, one per line — the purgatory move form.
-    candidates_input: String,
-    /// Exact-duplicate extras, one per line — their purgatory move form.
-    duplicates_input: String,
+    scan_id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -146,7 +151,111 @@ async fn similar_form() -> SimilarFormTemplate {
     }
 }
 
+#[derive(Default, Clone)]
+struct Scans(Arc<Mutex<VecDeque<(String, Arc<Scan>)>>>);
+impl Scans {
+    fn save(&self, scan: Scan) -> String {
+        let id = crate::hashing::moves::new_run("similar");
+        let mut scans = self.0.lock().unwrap();
+        scans.push_front((id.clone(), Arc::new(scan)));
+        scans.truncate(3);
+        id
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Selection {
+    scan_id: String,
+    similar: Vec<usize>,
+    exact: Vec<usize>,
+    purgatory: PathBuf,
+}
+
+impl Selection {
+    fn plan(self, scans: Scans, state: &AppState) -> Result<Plan, String> {
+        let scan = scans
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id == &self.scan_id)
+            .map(|(_, s)| s.clone())
+            .ok_or("Results expired. Run Find similar again.")?;
+        if !self.purgatory.is_absolute()
+            || self
+                .purgatory
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("Enter a full purgatory path without ..".into());
+        }
+        let purg = resolved_path(&self.purgatory);
+        if trees_nested(&scan.home, &purg).is_some()
+            || scan
+                .source
+                .as_ref()
+                .is_some_and(|b| trees_nested(b, &purg).is_some())
+        {
+            return Err("Choose a purgatory folder outside the scanned trees.".into());
+        }
+        scan.plan(&state.hashing, &purg, &self.exact, &self.similar)
+    }
+}
+
+async fn review(
+    State(state): State<AppState>,
+    Extension(scans): Extension<Scans>,
+    Json(selection): Json<Selection>,
+) -> Result<Json<Plan>, (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || selection.plan(scans, &state))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+#[derive(serde::Deserialize)]
+struct Confirmation {
+    selection: Selection,
+    token: String,
+}
+
+async fn apply(
+    State(state): State<AppState>,
+    Extension(scans): Extension<Scans>,
+    Extension(lock): Extension<super::VolumeLock>,
+    Json(request): Json<Confirmation>,
+) -> Result<axum::body::Body, (StatusCode, String)> {
+    let guard = lock
+        .try_lock_owned()
+        .map_err(|_| (StatusCode::CONFLICT, "Another operation is running.".into()))?;
+    let (tx, rx) = mpsc::unbounded_channel::<Result<String, Infallible>>();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let mut done = 0;
+        let mut last = std::time::Instant::now();
+        let result = request.selection.plan(scans, &state).and_then(|plan| {
+            if plan.token != request.token {
+                return Err("The files or destinations changed. Review again.".into());
+            }
+            plan.apply(&state.hashing, |n| {
+                done = n;
+                if last.elapsed().as_millis() >= 150 {
+                    let _ = tx.send(Ok(format!("{{\"done\":{n}}}\n")));
+                    last = std::time::Instant::now();
+                }
+            })
+        });
+        let reply = serde_json::json!({"done":done,"finished":true,"error":result.err()});
+        let _ = tx.send(Ok(format!("{reply}\n")));
+    });
+    Ok(axum::body::Body::from_stream(
+        tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+    ))
+}
+
 async fn similar_run(
+    Extension(scans): Extension<Scans>,
     State(state): State<AppState>,
     Form(form): Form<SimilarForm>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
@@ -154,7 +263,7 @@ async fn similar_run(
     if root_str.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "provide a tree to scan".into()));
     }
-    let root = PathBuf::from(&root_str);
+    let root = resolved_path(Path::new(&root_str));
 
     let compare_root = form
         .compare
@@ -173,46 +282,86 @@ async fn similar_run(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
-        let progress = move |done: usize, total: usize| {
-            let _ = progress_tx.send(Msg::Progress(done, total));
+        let hashing = state.hashing.for_scan(form.options);
+        // Parallel workers can report out of order. Serialize updates and
+        // always deliver stage boundaries, even for tiny or empty trees.
+        let last = std::sync::Mutex::new(("", 0, std::time::Instant::now()));
+        let progress = move |label: &'static str, done: usize, total: Option<usize>| {
+            let mut prev = last.lock().unwrap();
+            if prev.0 == label
+                && (done < prev.1 || (total != Some(done) && prev.2.elapsed().as_millis() < 150))
+            {
+                return;
+            }
+            *prev = (label, done, std::time::Instant::now());
+            let _ = progress_tx.send(Msg::Stage(label, done, total));
         };
-        let before = state.hashing.stats();
+        let before = hashing.stats();
 
         let html = match compare_root {
             Some(other) => {
-                let other_root = PathBuf::from(&other);
+                let other_root = resolved_path(Path::new(&other));
                 let outcome =
-                    match find_similar_between(&root, &other_root, &state.hashing, &progress) {
+                    match find_similar_between_staged(&root, &other_root, &hashing, &progress) {
                         Ok(outcome) => outcome,
                         Err(e) => {
                             let _ = done_tx.send(Msg::Error(e.to_string()));
                             return;
                         }
                     };
-                let after = state.hashing.stats();
-                // EXIF dates for the B copies power the per-row destination
-                // preview and the keep-both action (stored by the hashing service).
-                let b_paths: Vec<PathBuf> = outcome.matches.iter().map(|m| m.b.clone()).collect();
-                let dates = state.hashing.creation_dates(&b_paths, &progress);
+                let scan_id = scans.save(Scan {
+                    home: root,
+                    source: Some(other_root),
+                    exact: outcome.exact_duplicates.clone(),
+                    pairs: outcome
+                        .matches
+                        .iter()
+                        .map(|m| Pair {
+                            a: m.a.clone(),
+                            b: m.b.clone(),
+                            sizes: (m.a_bytes, m.b_bytes),
+                            upgrade: m.b_is_better.then_some((m.b_bytes, m.b_pixels)),
+                        })
+                        .collect(),
+                });
+                let after = hashing.stats();
                 render_similar_compare(
                     &outcome,
                     &root_str,
                     &other,
                     after.reused.saturating_sub(before.reused),
                     after.computed.saturating_sub(before.computed),
-                    &dates,
+                    scan_id,
                 )
             }
             None => {
-                let outcome = match find_similar(&root, &state.hashing, &progress) {
+                let outcome = match find_similar_staged(&root, &hashing, &progress) {
                     Ok(outcome) => outcome,
                     Err(e) => {
                         let _ = done_tx.send(Msg::Error(e.to_string()));
                         return;
                     }
                 };
-                let after = state.hashing.stats();
+                let after = hashing.stats();
+                let scan_id = scans.save(Scan {
+                    home: root,
+                    source: None,
+                    exact: outcome.exact_duplicates.clone(),
+                    pairs: outcome
+                        .groups
+                        .iter()
+                        .flat_map(|g| {
+                            g.candidates.iter().map(move |c| Pair {
+                                a: g.keeper.clone(),
+                                b: c.path.clone(),
+                                sizes: (g.keeper_bytes, c.bytes),
+                                upgrade: None,
+                            })
+                        })
+                        .collect(),
+                });
                 render_similar(
+                    scan_id,
                     &outcome,
                     &root_str,
                     after.reused.saturating_sub(before.reused),
@@ -232,35 +381,25 @@ fn render_similar_compare(
     b_root: &str,
     cache_reused: usize,
     cache_computed: usize,
-    dates: &[CreationDate],
+    scan_id: String,
 ) -> String {
     let swap_count = outcome
         .matches
         .iter()
         .filter(|m| !m.removable && m.b_is_better)
         .count();
-    let swaps_input = outcome
-        .matches
-        .iter()
-        .filter(|m| !m.removable && m.b_is_better)
-        .map(|m| format!("{}\t{}", to_string(&m.a), to_string(&m.b)))
-        .collect::<Vec<_>>()
-        .join("\n");
-
     let rows: Vec<serde_json::Value> = outcome
         .matches
         .iter()
-        .enumerate()
-        .map(|(i, m)| {
+        .map(|m| {
             serde_json::json!({
                 "a": to_string(&m.a),
                 "b": to_string(&m.b),
-                "date": dates.get(i).map(|d| d.to_string()).unwrap_or_else(|| "unknown".into()),
                 "distance": m.distance,
                 "verdict": if m.removable {
-                    "B is the smaller file — removable"
+                    "Keep A · B → purgatory"
                 } else {
-                    "B is the bigger file — swap available"
+                    "B → home · A → purgatory"
                 },
                 "removable": m.removable,
                 "a_pixels": m.a_pixels,
@@ -270,7 +409,9 @@ fn render_similar_compare(
             })
         })
         .collect();
-    let rows_json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
+    let rows_json = serde_json::to_string(&rows)
+        .unwrap_or_else(|_| "[]".into())
+        .replace('<', "\\u003c");
 
     let tpl = SimilarCompareTemplate {
         a_root: a_root.to_string(),
@@ -298,26 +439,16 @@ fn render_similar_compare(
                 })
                 .collect::<Vec<_>>(),
         )
-        .unwrap_or_else(|_| "[]".into()),
-        duplicates_input: outcome
-            .exact_duplicates
-            .iter()
-            .map(|d| format!("{}\t{}", to_string(&d.keeper), to_string(&d.path)))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        candidates_input: outcome
-            .removable_b
-            .iter()
-            .map(to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        swaps_input,
+        .unwrap_or_else(|_| "[]".into())
+        .replace('<', "\\u003c"),
+        scan_id,
     };
     tpl.render()
         .unwrap_or_else(|e| format!("render error: {e}"))
 }
 
 fn render_similar(
+    scan_id: String,
     outcome: &SimilarOutcome,
     root: &str,
     cache_reused: usize,
@@ -340,7 +471,9 @@ fn render_similar(
             })
         })
         .collect();
-    let rows_json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
+    let rows_json = serde_json::to_string(&rows)
+        .unwrap_or_else(|_| "[]".into())
+        .replace('<', "\\u003c");
 
     let tpl = SimilarResultTemplate {
         root: root.to_string(),
@@ -350,7 +483,6 @@ fn render_similar(
         lossy: outcome.lossy,
         group_count: outcome.groups.len(),
         candidate_count: outcome.candidates,
-        removable_count: outcome.removable.len(),
         duplicate_count: outcome.exact_duplicates.len(),
         rows_json,
         duplicates_json: serde_json::to_string(
@@ -365,19 +497,9 @@ fn render_similar(
                 })
                 .collect::<Vec<_>>(),
         )
-        .unwrap_or_else(|_| "[]".into()),
-        duplicates_input: outcome
-            .exact_duplicates
-            .iter()
-            .map(|d| format!("{}\t{}", to_string(&d.keeper), to_string(&d.path)))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        candidates_input: outcome
-            .removable
-            .iter()
-            .map(to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
+        .unwrap_or_else(|_| "[]".into())
+        .replace('<', "\\u003c"),
+        scan_id,
     };
     tpl.render()
         .unwrap_or_else(|e| format!("render error: {e}"))

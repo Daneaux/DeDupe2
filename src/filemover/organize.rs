@@ -9,7 +9,6 @@ use crate::exif::CreationDate;
 use crate::hashing::moves::MoveOp;
 use crate::hashing::HashService;
 use crate::hashing::ShallowRecord;
-use crate::image_reader::collect_image_files;
 use crate::scanner::compare::{deep_scan_pairs, DupPair};
 
 /// `files` are `(source, capture date)` pairs: scanning deliberately does
@@ -119,7 +118,7 @@ pub fn organize_into_destination(
         if !dir.is_dir() {
             continue;
         }
-        let existing = match collect_image_files(dir) {
+        let existing = match hashing.scan_files(dir) {
             Ok(v) => v,
             Err(_) => continue,
         };

@@ -35,6 +35,8 @@ struct OrganizeFormTemplate {
 
 #[derive(serde::Deserialize)]
 struct OrganizeForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     source: String,
     destination: String,
     format: Option<String>,
@@ -43,6 +45,7 @@ struct OrganizeForm {
 #[derive(Template)]
 #[template(path = "organize_result.html")]
 struct OrganizeResultTemplate {
+    options: crate::image_reader::ScanOptions,
     source: String,
     destination: String,
     format: String,
@@ -65,6 +68,8 @@ struct OrganizeRowView {
 
 #[derive(serde::Deserialize)]
 struct OrganizeRunForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     files: String,
     dates: Option<String>,
     destination: String,
@@ -131,10 +136,11 @@ async fn organize_scan(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        let files = match crate::image_reader::collect_image_files(Path::new(&source_str)) {
+        let files = match hashing.scan_files(Path::new(&source_str)) {
             Ok(files) => files,
             Err(e) => {
                 let _ = done_tx.send(Msg::Error(e.to_string()));
@@ -142,9 +148,9 @@ async fn organize_scan(
             }
         };
         progress(0, files.len());
-        let before = state.hashing.stats();
-        let dates = state.hashing.creation_dates(&files, &progress);
-        let after = state.hashing.stats();
+        let before = hashing.stats();
+        let dates = hashing.creation_dates(&files, &progress);
+        let after = hashing.stats();
         let cache_reused = after.reused.saturating_sub(before.reused);
         let cache_computed = after.computed.saturating_sub(before.computed);
         let dated: Vec<crate::scanner::compare::DatedOriginal> = files
@@ -185,6 +191,7 @@ async fn organize_scan(
         let (rows, rows_more) = truncate_rows(rows);
 
         let tpl = OrganizeResultTemplate {
+            options: form.options,
             source: source_str,
             destination,
             format,
@@ -235,18 +242,19 @@ async fn organize_run(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, files.len());
 
-        let dated = dated_from_form(&files, &carried, &carried_unknown, &state.hashing);
+        let dated = dated_from_form(&files, &carried, &carried_unknown, &hashing);
         let outcome = organize_into_destination(
             &dated,
             Path::new(&destination),
             &format,
             op,
-            &state.hashing,
+            &hashing,
             &progress,
         );
 

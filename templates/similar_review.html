@@ -1,0 +1,30 @@
+{% if duplicate_count > 0 %}
+  <h3>Exact duplicates ({{ duplicate_count }})</h3>
+  <p>Only the selected extra copies go to purgatory. Check any visual matches separately.</p>
+  {% let key = "dups" %}
+  {% include "similar_selection.html" %}
+{% endif %}
+
+<form class="merge-form" id="similar-review-form" data-scan="{{ scan_id }}">
+  <label class="field">
+    <span>Purgatory folder</span>
+    <input type="text" name="purgatory" required placeholder="/path/to/purgatory" />
+    <span class="hint">Choose a folder outside the scanned trees. Files keep their original subfolders under A or B in purgatory.</span>
+  </label>
+  <div class="modal-actions">
+    <strong id="similar-total" aria-live="polite">0 pairs selected</strong>
+    <button type="submit" class="btn btn-primary" disabled>Review selected moves</button>
+  </div>
+</form>
+<dialog id="similar-review" aria-labelledby="review-title">
+  <h2 id="review-title">Review selected moves</h2>
+  <p id="review-status" role="status"></p>
+  <p id="review-summary"></p>
+  <p class="hint">Existing files keep their names. Incoming files get a suffix if needed. Across drives, each copy is verified before its source is removed. If a move fails, earlier moves stay in place and the batch stops.</p>
+  <ol id="review-list"></ol>
+  <div class="modal-actions">
+    <button type="button" class="btn btn-secondary" id="review-more" hidden>Show more</button>
+    <button type="button" class="btn btn-secondary" id="review-back">Back to selection</button>
+    <button type="button" class="btn btn-primary" id="review-confirm" hidden>Confirm moves</button>
+  </div>
+</dialog>

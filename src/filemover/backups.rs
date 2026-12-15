@@ -84,6 +84,7 @@ type Key = (OsString, u64);
 // Split each directory's share of the progress bar among its children.
 // This gives a monotonic estimate without a second pass over a network tree.
 fn visit(
+    options: crate::image_reader::ScanOptions,
     dir: &Path,
     side: usize,
     skipped: &mut Vec<String>,
@@ -109,6 +110,9 @@ fn visit(
                 continue;
             }
         };
+        if meta.is_dir() && options.excludes_dir(&path) {
+            continue;
+        }
         if path == dir || last.elapsed().as_millis() >= 150 {
             let current = if meta.is_dir() {
                 &path
@@ -152,9 +156,16 @@ fn visit(
                 match entry {
                     Ok(entry) => {
                         let name = entry.file_name();
-                        if ![".DS_Store", MARKER_DIR, ".Trashes", ".Trash", "#recycle"]
-                            .iter()
-                            .any(|ignored| name == *ignored)
+                        if ![
+                            ".DS_Store",
+                            MARKER_DIR,
+                            ".Trashes",
+                            ".Trash",
+                            ".Spotlight-V100",
+                            "#recycle",
+                        ]
+                        .iter()
+                        .any(|ignored| name == *ignored)
                         {
                             children.push(entry.path());
                         }
@@ -257,7 +268,7 @@ fn relative_target<'a>(source: &'a Path, root: &Path, layout: &Layout) -> Result
 }
 
 pub fn preview(authority: &Path, sources: &[PathBuf], layout: &Layout) -> Result<Plan, String> {
-    plan_moves(authority, sources, layout, &mut |_| {})
+    plan_moves(authority, sources, layout, Default::default(), &mut |_| {})
 }
 
 fn checked_roots(authority: &Path, sources: &[PathBuf]) -> Result<(PathBuf, Vec<PathBuf>), String> {
@@ -287,20 +298,32 @@ pub(crate) fn plan_moves(
     authority: &Path,
     sources: &[PathBuf],
     layout: &Layout,
+    options: crate::image_reader::ScanOptions,
     report: &mut impl FnMut(Progress),
 ) -> Result<Plan, String> {
     let (authority, roots) = checked_roots(authority, sources)?;
+    if options.excludes_tree(&authority) || roots.iter().any(|root| options.excludes_tree(root)) {
+        return Err("A selected folder is inside an ignored library or app.".into());
+    }
     let mut plan = Plan::default();
     let mut existing = HashSet::new();
-    visit(&authority, 0, &mut plan.skipped, report, |_, key| {
-        plan.authority_files += 1;
-        existing.insert(key);
-        Ok(())
-    })?;
+    visit(
+        options,
+        &authority,
+        0,
+        &mut plan.skipped,
+        report,
+        |_, key| {
+            plan.authority_files += 1;
+            existing.insert(key);
+            Ok(())
+        },
+    )?;
     let mut selected = HashSet::new();
     plan.roots = roots;
     for (root_index, dir) in plan.roots.iter().enumerate() {
         visit(
+            options,
             dir,
             root_index + 1,
             &mut plan.skipped,
@@ -362,7 +385,7 @@ pub fn run(
     verify_hash: bool,
     mut report: impl FnMut(Progress),
 ) -> Result<Outcome, String> {
-    let plan = plan_moves(authority, sources, layout, &mut report)?;
+    let plan = plan_moves(authority, sources, layout, hashing.options, &mut report)?;
     if token != plan.token {
         return Err("The list of moves changed. Preview again before moving files.".into());
     }
@@ -406,6 +429,13 @@ pub fn run(
 }
 
 impl Plan {
+    pub(crate) fn record_volumes(&self, hashing: &HashService, authority: &Path) {
+        hashing.note_volume(authority);
+        for root in &self.roots {
+            hashing.note_volume(root);
+        }
+    }
+
     pub(crate) fn contains_folder(&self, folder: &Path, token: &str) -> bool {
         self.token == token
             && self
@@ -431,6 +461,16 @@ pub fn review_removal(
     folder: &Path,
     protected: &[PathBuf],
 ) -> Result<Removal, String> {
+    review_filtered(authority, sources, folder, protected, Default::default())
+}
+
+pub(crate) fn review_filtered(
+    authority: &Path,
+    sources: &[PathBuf],
+    folder: &Path,
+    protected: &[PathBuf],
+    options: crate::image_reader::ScanOptions,
+) -> Result<Removal, String> {
     let (authority, roots) = checked_roots(authority, sources)?;
     let actual = root(folder)?;
     if actual != folder || !roots.iter().any(|dir| actual.starts_with(dir)) {
@@ -452,6 +492,11 @@ pub fn review_removal(
         let entry = entry.map_err(|e| e.to_string())?;
         let meta = entry.metadata().map_err(|e| e.to_string())?;
         let stat = FileStat::of(&meta);
+        if meta.is_dir() && options.excludes_dir(entry.path()) {
+            return Err(
+                "This folder contains an ignored library or app. Choose a smaller folder.".into(),
+            );
+        }
         if stat.dev != device
             || entry.file_name() == MARKER_DIR
             || (entry.depth() == 0 && !meta.is_dir())

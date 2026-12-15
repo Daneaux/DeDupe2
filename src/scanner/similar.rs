@@ -15,14 +15,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
+use super::compare::{deep_scan_groups, DuplicateGroup};
 use crate::hashing::service::Full;
 use crate::hashing::ShallowRecord;
 use crate::hashing::{HashService, Proof};
 use crate::image_reader::{
-    collect_image_files, distance, lossy_kind, Phash, DHASH_SIMILAR_MAX_DISTANCE,
-    SIMILAR_MAX_DISTANCE,
+    distance, lossy_kind, Phash, DHASH_SIMILAR_MAX_DISTANCE, SIMILAR_MAX_DISTANCE,
 };
 use crate::Progress;
+
+/// A missing total means that directory discovery is still in progress.
+pub(crate) type StageProgress<'a> =
+    &'a (dyn Fn(&'static str, usize, Option<usize>) + Send + Sync + 'a);
 
 /// One other copy of the same picture, with the evidence for its verdict.
 #[derive(Debug, Clone)]
@@ -77,7 +81,19 @@ pub fn find_similar(
     hashing: &HashService,
     progress: Progress,
 ) -> Result<SimilarOutcome, Box<dyn std::error::Error>> {
-    let (scanned, entries) = collect_lossy(root, hashing, progress)?;
+    find_similar_staged(root, hashing, &|_, done, total| {
+        if let Some(total) = total {
+            progress(done, total);
+        }
+    })
+}
+
+pub(crate) fn find_similar_staged(
+    root: &Path,
+    hashing: &HashService,
+    progress: StageProgress,
+) -> Result<SimilarOutcome, Box<dyn std::error::Error>> {
+    let (scanned, entries) = collect_lossy(root, hashing, false, progress)?;
     let lossy_hashed = entries.len();
 
     // Exact duplicates first (shallow 64kb hash, proven from the full
@@ -86,21 +102,25 @@ pub fn find_similar(
     let mut exact_duplicates: Vec<ExactDuplicate> = Vec::new();
     let mut excluded: HashSet<usize> = HashSet::new();
     {
-        let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
-        let shallow = decoded_shallow(hashing, &paths);
         let mut buckets: HashMap<ShallowRecord, Vec<usize>> = HashMap::new();
-        for (i, record) in shallow.iter().enumerate() {
-            if let Some(record) = record {
-                buckets.entry(*record).or_default().push(i);
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(record) = entry.shallow {
+                buckets.entry(record).or_default().push(i);
             }
         }
+        let total = buckets.values().filter(|v| v.len() > 1).map(Vec::len).sum();
+        let mut done = 0;
+        progress("Verify exact duplicates", 0, Some(total));
         for members in buckets.into_values() {
             if members.len() < 2 {
                 continue;
             }
             let mut clusters: Vec<(Full, Vec<usize>)> = Vec::new();
             for &i in &members {
-                let Ok(full) = hashing.full(&entries[i].path) else {
+                let full = hashing.full(&entries[i].path);
+                done += 1;
+                progress("Verify exact duplicates", done, Some(total));
+                let Ok(full) = full else {
                     continue; // can't be proven: stays in the similarity pass
                 };
                 match clusters
@@ -134,8 +154,7 @@ pub fn find_similar(
         }
     }
 
-    // Union-find over similar pairs (O(n²) popcounts; the file set here is
-    // already narrowed to lossy images).
+    // Union-find over the remaining visual matches.
     let n = entries.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -145,30 +164,28 @@ pub fn find_similar(
         }
         x
     }
-    let mut unions = 0usize;
-    for i in 0..n {
-        progress(unions, n.max(1));
+    let mut index = VisualIndex::new(n);
+    let total = n - excluded.len();
+    let mut done = 0;
+    progress("Compare visual fingerprints", 0, Some(total));
+    for (i, entry) in entries.iter().enumerate() {
         if excluded.contains(&i) {
             continue;
         }
-        for j in (i + 1)..n {
-            if excluded.contains(&j) {
-                continue;
-            }
-            if entries[i].kind != entries[j].kind {
-                continue;
-            }
-            if !chroma_compatible(entries[i].chroma, entries[j].chroma) {
-                continue;
-            }
-            if hashes_similar(&entries[i], &entries[j]) {
+        // Only earlier files are indexed. Each pair is considered at most once.
+        index.visit(entry, |j| {
+            if chroma_compatible(entry.chroma, entries[j].chroma)
+                && hashes_similar(entry, &entries[j])
+            {
                 let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                 if ri != rj {
                     parent[ri] = rj;
-                    unions += 1;
                 }
             }
-        }
+        });
+        index.add(i, entry);
+        done += 1;
+        progress("Compare visual fingerprints", done, Some(total));
     }
 
     let mut members: std::collections::HashMap<usize, Vec<usize>> =
@@ -289,6 +306,7 @@ fn pick_better(a_pixels: u64, a_bytes: u64, b_pixels: u64, b_bytes: u64) -> std:
 }
 
 struct LossyEntry {
+    shallow: Option<ShallowRecord>,
     path: PathBuf,
     kind: u8,
     phash: Phash,
@@ -336,19 +354,53 @@ fn chroma_compatible(a: Option<u8>, b: Option<u8>) -> bool {
     true
 }
 
-/// Shallow records of decoded files, in order; `None` for undecodable or
-/// unreadable ones (they are never exact duplicates here).
-fn decoded_shallow(hashing: &HashService, paths: &[PathBuf]) -> Vec<Option<ShallowRecord>> {
-    hashing
-        .shallow_batch(paths, &|_, _| {})
-        .into_iter()
-        .map(|shallow| {
-            shallow
-                .ok()
-                .map(|s| s.record)
-                .filter(|record| record.decoded)
+// Two hashes within distance D must share at least one of D+1
+// disjoint bit ranges. Probe just those ranges, deduplicating candidates
+// before applying the unchanged full hash, gradient and chroma tests.
+struct VisualIndex {
+    buckets: HashMap<(u8, u32, u64), Vec<usize>>,
+    seen: Vec<usize>,
+    query: usize,
+}
+
+impl VisualIndex {
+    fn new(len: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            seen: vec![0; len],
+            query: 0,
+        }
+    }
+
+    fn keys(entry: &LossyEntry) -> impl Iterator<Item = (u8, u32, u64)> {
+        let (kind, hash) = (entry.kind, entry.phash.hash);
+        let parts = SIMILAR_MAX_DISTANCE + 1;
+        (0..parts).map(move |part| {
+            let start = part * 64 / parts;
+            let width = (part + 1) * 64 / parts - start;
+            (kind, part, (hash >> start) & (u64::MAX >> (64 - width)))
         })
-        .collect()
+    }
+
+    fn add(&mut self, i: usize, entry: &LossyEntry) {
+        for key in Self::keys(entry) {
+            self.buckets.entry(key).or_default().push(i);
+        }
+    }
+
+    fn visit(&mut self, entry: &LossyEntry, mut visit: impl FnMut(usize)) {
+        self.query += 1;
+        for key in Self::keys(entry) {
+            if let Some(ids) = self.buckets.get(&key) {
+                for &i in ids {
+                    if self.seen[i] != self.query {
+                        self.seen[i] = self.query;
+                        visit(i);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Every lossy same-kind file under `root` with its perceptual data (kind
@@ -357,25 +409,43 @@ fn decoded_shallow(hashing: &HashService, paths: &[PathBuf]) -> Vec<Option<Shall
 fn collect_lossy(
     root: &Path,
     hashing: &HashService,
-    progress: Progress,
+    second: bool,
+    progress: StageProgress,
 ) -> Result<(usize, Vec<LossyEntry>), Box<dyn std::error::Error>> {
+    let listing = if second {
+        "B · List media"
+    } else {
+        "A · List media"
+    };
+    let features = if second {
+        "B · Visual and shallow hashes"
+    } else {
+        "A · Visual and shallow hashes"
+    };
+    progress(listing, 0, None);
     hashing.use_share_results(root);
-    let files = collect_image_files(root)?;
+    let files = hashing.scan_files(root)?;
     let scanned = files.len();
+    progress(listing, scanned, Some(scanned));
     let lossy: Vec<(PathBuf, u8)> = files
         .into_iter()
         .filter_map(|path| lossy_kind(&path).map(|kind| (path, kind)))
         .collect();
     let total = lossy.len();
+    progress(features, 0, Some(total));
     let done = AtomicUsize::new(0);
 
     let entries: Vec<LossyEntry> = lossy
         .par_iter()
         .filter_map(|(path, kind)| {
-            let decoded = hashing.decoded(path).ok().flatten();
-            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            progress(done.fetch_add(1, Ordering::SeqCst) + 1, total);
-            decoded.map(|d| LossyEntry {
+            let data = hashing.similar_features(path);
+            progress(
+                features,
+                done.fetch_add(1, Ordering::Relaxed) + 1,
+                Some(total),
+            );
+            data.map(|(d, bytes, shallow)| LossyEntry {
+                shallow,
                 path: path.clone(),
                 kind: *kind,
                 phash: d.phash,
@@ -398,75 +468,89 @@ pub fn find_similar_between(
     hashing: &HashService,
     progress: Progress,
 ) -> Result<SimilarCompareOutcome, Box<dyn std::error::Error>> {
-    let (scanned_a, a_entries) = collect_lossy(a_root, hashing, progress)?;
-    let (scanned_b, b_entries) = collect_lossy(b_root, hashing, progress)?;
+    find_similar_between_staged(a_root, b_root, hashing, &|_, done, total| {
+        if let Some(total) = total {
+            progress(done, total);
+        }
+    })
+}
+
+pub(crate) fn find_similar_between_staged(
+    a_root: &Path,
+    b_root: &Path,
+    hashing: &HashService,
+    progress: StageProgress,
+) -> Result<SimilarCompareOutcome, Box<dyn std::error::Error>> {
+    let (scanned_a, a_entries) = collect_lossy(a_root, hashing, false, progress)?;
+    let (scanned_b, b_entries) = collect_lossy(b_root, hashing, true, progress)?;
 
     // Exact duplicates first: shallow 64kb hash match between the trees,
     // proven from the full results. Those B files are the same picture as
     // an A copy, not "similar", and skip the similarity analysis entirely.
-    let mut exact_duplicates: Vec<ExactDuplicate> = Vec::new();
-    let mut duplicate_b: HashSet<usize> = HashSet::new();
-    {
-        let a_paths: Vec<PathBuf> = a_entries.iter().map(|e| e.path.clone()).collect();
-        let b_paths: Vec<PathBuf> = b_entries.iter().map(|e| e.path.clone()).collect();
-        let a_shallow = decoded_shallow(hashing, &a_paths);
-        let b_shallow = decoded_shallow(hashing, &b_paths);
-        let mut a_by_hash: HashMap<ShallowRecord, usize> = HashMap::new();
-        for (i, record) in a_shallow.iter().enumerate() {
-            if let Some(record) = record {
-                a_by_hash.entry(*record).or_insert(i);
-            }
-        }
-        for (j, record) in b_shallow.iter().enumerate() {
-            let Some(&i) = record.as_ref().and_then(|r| a_by_hash.get(r)) else {
-                continue;
-            };
-            let content_a = hashing.full(&a_entries[i].path);
-            let content_b = hashing.full(&b_entries[j].path);
-            if let (Ok(content_a), Ok(content_b)) = (content_a, content_b) {
-                if matches!(hashing.prove(&content_a, &content_b), Ok(Proof::Same)) {
-                    duplicate_b.insert(j);
-                    exact_duplicates.push(ExactDuplicate {
-                        keeper: a_entries[i].path.clone(),
-                        path: b_entries[j].path.clone(),
-                    });
-                }
-            }
+    let mut buckets = HashMap::<ShallowRecord, DuplicateGroup>::new();
+    for a in &a_entries {
+        if let Some(hash) = a.shallow {
+            buckets
+                .entry(hash)
+                .or_insert_with(|| DuplicateGroup {
+                    a: Vec::new(),
+                    b: Vec::new(),
+                })
+                .a
+                .push(a.path.clone());
         }
     }
-    exact_duplicates.sort_by(|a, b| a.path.cmp(&b.path));
+    for b in &b_entries {
+        if let Some(group) = b.shallow.and_then(|hash| buckets.get_mut(&hash)) {
+            group.b.push(b.path.clone());
+        }
+    }
+    let groups: Vec<_> = buckets.into_values().filter(|g| !g.b.is_empty()).collect();
+    let exact = deep_scan_groups(&groups, hashing, &|done, total| {
+        progress("Verify exact duplicates", done, Some(total))
+    });
+    drop(groups);
+    let exact_duplicates: Vec<_> = exact
+        .confirmed
+        .into_iter()
+        .map(|pair| ExactDuplicate {
+            keeper: pair.a,
+            path: pair.b,
+        })
+        .collect();
+    let duplicate_b: HashSet<_> = exact_duplicates.iter().map(|pair| &pair.path).collect();
 
-    // For each remaining B file, the best A match: nearest phash, then
-    // larger A copy.
     let mut matches = Vec::new();
     let mut removable_b = Vec::new();
-    for (j, b) in b_entries.iter().enumerate() {
-        if duplicate_b.contains(&j) {
-            continue;
+    let total = b_entries.len() - duplicate_b.len();
+    progress("Compare visual fingerprints", 0, Some(total));
+    let mut index = VisualIndex::new(if total > 0 { a_entries.len() } else { 0 });
+    if total > 0 {
+        for (i, a) in a_entries.iter().enumerate() {
+            index.add(i, a);
         }
+    }
+    for (j, b) in b_entries
+        .iter()
+        .filter(|b| !duplicate_b.contains(&b.path))
+        .enumerate()
+    {
         let mut best: Option<(&LossyEntry, u32)> = None;
-        for a in &a_entries {
-            if a.kind != b.kind {
-                continue;
+        index.visit(b, |i| {
+            let a = &a_entries[i];
+            if !chroma_compatible(a.chroma, b.chroma) || !hashes_similar(a, b) {
+                return;
             }
-            if !chroma_compatible(a.chroma, b.chroma) {
-                continue;
+            let d = distance(a.phash.hash, b.phash.hash);
+            let rank = |entry: &LossyEntry, d| (d, std::cmp::Reverse(entry.phash.pixels()));
+            if best.is_none_or(|(old, old_d)| {
+                rank(a, d) < rank(old, old_d)
+                    || (rank(a, d) == rank(old, old_d) && a.path < old.path)
+            }) {
+                best = Some((a, d));
             }
-            if !hashes_similar(a, b) {
-                continue;
-            }
-            let distance = distance(a.phash.hash, b.phash.hash);
-            let replace = match best {
-                None => true,
-                Some((current, current_distance)) => {
-                    (distance, std::cmp::Reverse(a.phash.pixels()))
-                        < (current_distance, std::cmp::Reverse(current.phash.pixels()))
-                }
-            };
-            if replace {
-                best = Some((a, distance));
-            }
-        }
+        });
+        progress("Compare visual fingerprints", j + 1, Some(total));
         let Some((a, distance)) = best else {
             continue;
         };
@@ -504,4 +588,56 @@ pub fn find_similar_between(
         matches,
         removable_b,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_index_matches_exhaustive_search_without_duplicate_visits() {
+        // Exercise each possible sole matching range at the distance limit.
+        let mut entries = Vec::new();
+        for seed in [0, u64::MAX, 0x291a_deed_4339_74c3] {
+            for kind in [1, 2] {
+                for keep in 0..8 {
+                    let mut hash = seed;
+                    for part in 0..7 {
+                        if part != keep {
+                            hash ^= 1 << (part * 64 / 7);
+                        }
+                    }
+                    for hash in [hash, seed] {
+                        entries.push(LossyEntry {
+                            path: PathBuf::new(),
+                            kind,
+                            shallow: None,
+                            phash: Phash {
+                                hash,
+                                width: 10,
+                                height: 10,
+                            },
+                            chroma: Some(20),
+                            dhash: Some(0),
+                            bytes: 1,
+                        });
+                    }
+                }
+            }
+        }
+        let mut index = VisualIndex::new(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            let expected: HashSet<_> = (0..i)
+                .filter(|&j| entries[j].kind == entry.kind && hashes_similar(entry, &entries[j]))
+                .collect();
+            let mut visited = HashSet::new();
+            index.visit(entry, |j| {
+                assert_eq!(entries[j].kind, entry.kind);
+                assert!(visited.insert(j));
+            });
+            visited.retain(|&j| hashes_similar(entry, &entries[j]));
+            assert_eq!(visited, expected);
+            index.add(i, entry);
+        }
+    }
 }

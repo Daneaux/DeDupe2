@@ -10,7 +10,6 @@ use super::safe_fs::remove_if_empty;
 use super::{FileMoverError, Progress};
 use crate::hashing::moves::MoveOp;
 use crate::hashing::HashService;
-use crate::image_reader::collect_image_files;
 
 #[derive(Debug)]
 pub struct ConsolidationOutcome {
@@ -121,6 +120,7 @@ fn consolidate_plan(
     let mut entries = Vec::new();
 
     for mut group in groups {
+        group.retain(|event| !hashing.options.excludes_tree(&event.path));
         if group.len() < 2 {
             continue;
         }
@@ -135,7 +135,8 @@ fn consolidate_plan(
 
         let mut files: Vec<(PathBuf, usize)> = Vec::new();
         for (idx, folder) in group.iter().enumerate() {
-            for p in collect_image_files(&folder.path)
+            for p in hashing
+                .scan_files(&folder.path)
                 .map_err(|e| FileMoverError::Other(e.to_string()))?
             {
                 files.push((p, idx));

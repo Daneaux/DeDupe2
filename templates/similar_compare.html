@@ -21,126 +21,26 @@
     </div>
     <div class="summary-stat">
       <span class="summary-value">{{ removable_count }}</span>
-      <span class="summary-label">B copies safe to remove</span>
+      <span class="summary-label">pairs favor A</span>
     </div>
     <div class="summary-stat">
       <span class="summary-value">{{ swap_count }}</span>
-      <span class="summary-label">B copies better than A (swappable)</span>
+      <span class="summary-label">pairs favor B</span>
     </div>
   </div>
 
-  {% if duplicate_count > 0 %}
-  <article class="collection">
-    <div class="collection-head">
-      <span class="collection-title">Exact duplicates</span>
-      <span class="badge badge-dirty">{{ duplicate_count }}</span>
-      <span class="collection-sub">identical content (64kb head + full content hash) — eliminated before similarity</span>
-    </div>
-    <div class="table-tools">
-      <input type="text" class="table-filter" id="similar-filter-dups" placeholder="filter this table…" />
-      <span class="hint" id="similar-count-dups"></span>
-    </div>
-    <div class="table-scroll">
-      <table class="compare-table">
-        <thead><tr><th>A (kept)</th><th>B (exact copy)</th></tr></thead>
-        <tbody id="similar-table-dups"></tbody>
-      </table>
-    </div>
-    <form method="post" action="/compare/purgatory-duplicates" id="purgatory-form-dups" class="merge-form">
-      <input type="hidden" name="pairs" value="{{ duplicates_input }}" />
-      <input type="hidden" name="b_root" value="{{ b_root }}" />
-      <label class="field">
-        <span>Purgatory folder</span>
-        <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-        <span class="hint">Step 1 — moves the exact B copies out of the candidate tree, keeping its layout. The A copies stay.</span>
-      </label>
-      <div class="modal-actions">
-        <button type="submit" class="btn btn-small btn-secondary">Move {{ duplicate_count }} exact B copies to purgatory</button>
-      </div>
-    </form>
-  </article>
+  {% if match_count > 0 || duplicate_count > 0 %}
+  <p><strong>Check a pair to include it in review.</strong> Nothing moves until you confirm. Filtering unchecks pairs hidden by the filter.</p>
+  {% if match_count > 0 %}
+  <h3>Visual matches</h3>
+  <p>We suggest the larger file, then the one with more pixels. Check the previews because size alone can’t guarantee quality. A is on the left and wins a full tie. If several selected B files match one A, only the best goes home. The rest go to purgatory.</p>
+  {% let key = "matches" %}
+  {% include "similar_selection.html" %}
   {% endif %}
-
-  {% if match_count == 0 %}
-  <p class="placeholder">No similar images between A and B.</p>
+  {% include "similar_review.html" %}
   {% else %}
-  <div class="table-tools">
-    <input type="text" class="table-filter" id="similar-filter-matches" placeholder="filter this table…" />
-    <label class="field similarity-slider">
-      <span>similarity &le;</span>
-      <input type="range" id="similar-similarity-matches" min="0" max="6" value="6" />
-      <span class="hint" id="similar-similarity-matches-value">6</span>
-      <span class="hint">bits of pHash distance — lower is stricter; 0 = essentially identical structure</span>
-    </label>
-    <span class="hint" id="similar-count-matches"></span>
-  </div>
-  <div class="table-scroll">
-    <table class="compare-table">
-      <thead><tr><th>Use</th><th>Preview</th><th>A (kept when bigger)</th><th>B</th><th>Verdict</th><th>Action</th><th>Destination (EXIF of B)</th><th>Distance</th><th>A px</th><th>B px</th><th>A size</th><th>B size</th><th>Size &Delta;</th></tr></thead>
-      <tbody id="similar-table-matches"></tbody>
-    </table>
-  </div>
-
-  <form method="post" action="/similar/decide" id="similar-decide-form" class="merge-form">
-    <input type="hidden" name="decisions" value="" />
-    <input type="hidden" name="a_root" value="{{ a_root }}" />
-    <input type="hidden" name="b_root" value="{{ b_root }}" />
-    <label class="field">
-      <span>Purgatory folder (for B copies and "keep neither")</span>
-      <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-    </label>
-    <label class="field">
-      <span>Destination format for "keep both"</span>
-      <input type="text" name="format" id="similar-decide-format" value="YYYY/MM-DD &lt;folder description&gt;" />
-      <span class="hint">Editing this recomputes the Destination column live. The destination root is A: {{ a_root }}</span>
-    </label>
-    <span class="hint">
-      Tick rows, choose an action per row, then apply. 1 &middot; keep both (B is renamed in and moved to its EXIF
-      destination under A); 2 &middot; keep neither (both copies move to purgatory); 3 &middot; take bigger (suggested).
-      Every move is a rename on the same drive, or copy &rarr; verify &rarr; remove across drives; failures leave both copies.
-    </span>
-    <div class="modal-actions">
-      <button type="submit" class="btn btn-small btn-primary">Apply selected decisions</button>
-    </div>
-  </form>
-
-  <form method="post" action="/compare/purgatory" id="purgatory-form" class="merge-form">
-    <input type="hidden" name="files" value="{{ candidates_input }}" />
-    <input type="hidden" name="b_root" value="{{ b_root }}" />
-    <label class="field">
-      <span>Purgatory folder</span>
-      <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-      <span class="hint">Step 1 — moves the flagged B copies out of the tree, keeping their folder layout. The A copies stay untouched.</span>
-    </label>
-    <div class="modal-actions">
-      <button type="submit" class="btn btn-small btn-secondary" {% if removable_count == 0 %}disabled{% endif %}>Move {{ removable_count }} B copies to purgatory</button>
-    </div>
-  </form>
-
-  {% if swap_count > 0 %}
-  <form method="post" action="/similar/swap" id="similar-swap-form" class="merge-form">
-    <input type="hidden" name="swaps" value="{{ swaps_input }}" />
-    <input type="hidden" name="a_root" value="{{ a_root }}" />
-    <input type="hidden" name="b_root" value="{{ b_root }}" />
-    <label class="field">
-      <span>Purgatory folder (for A's worse copies)</span>
-      <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-      <span class="hint">
-        Step 2 — for matches where B holds the bigger file: A's worse copy is moved to purgatory first
-        (a rename, or copy &rarr; verify &rarr; remove across drives), then B's better copy takes its place in A, also verified.
-        If either half fails, both copies stay where they are.
-      </span>
-    </label>
-    <div class="modal-actions">
-      <button type="submit" class="btn btn-small btn-secondary">Swap {{ swap_count }} better B copies into A</button>
-    </div>
-  </form>
+  <p class="placeholder">No matches found.</p>
   {% endif %}
-  {% endif %}
-
-  <div class="toolbar-actions">
-    <a class="btn btn-secondary" href="/similar">Back to similar</a>
-  </div>
 </section>
 
 <script id="similar-matches-data" type="application/json">{{ rows_json|safe }}</script>

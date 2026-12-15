@@ -279,6 +279,17 @@ impl Identity {
         }))
     }
 
+    /// Mounts available for volume-wide operations, including bound shares.
+    pub(crate) fn mounted_roots(&self) -> HashMap<VolumeId, PathBuf> {
+        let mut paths = sys::mount_roots();
+        paths.extend(self.roots.iter().map(|(root, _)| root.clone()));
+        paths
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .filter_map(|p| self.volume_root(&p).ok().flatten())
+            .collect()
+    }
+
     /// The root of the volume holding `path` and its id: the bound root
     /// ([`Identity::with_root`]), or else the mount point (where relative
     /// paths start). `None` when the volume's root isn't reachable from
@@ -303,8 +314,23 @@ impl Identity {
     /// removed), so every spelling of a file gets the same [`FileRef`] and
     /// [`Located::path`] is the canonical path.
     pub fn locate(&self, path: &Path) -> io::Result<Located> {
+        self.locate_checked(path, false)
+    }
+
+    pub(crate) fn locate_file(&self, path: &Path) -> io::Result<Located> {
+        self.locate_checked(path, true)
+    }
+
+    fn locate_checked(&self, path: &Path, require_file: bool) -> io::Result<Located> {
         let path = fs::canonicalize(path)?;
-        let stat = FileStat::of(&fs::metadata(&path)?);
+        let meta = fs::metadata(&path)?;
+        if require_file && !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a file: {}", path.display()),
+            ));
+        }
+        let stat = FileStat::of(&meta);
         if let Some(file) = self.bound_ref(&path) {
             return Ok(Located {
                 file: file?,

@@ -21,83 +21,22 @@
     </div>
     <div class="summary-stat">
       <span class="summary-value">{{ candidate_count }}</span>
-      <span class="summary-label">smaller copies found</span>
-    </div>
-    <div class="summary-stat">
-      <span class="summary-value">{{ removable_count }}</span>
-      <span class="summary-label">removal candidates</span>
+      <span class="summary-label">visual pairs</span>
     </div>
   </div>
 
-  {% if duplicate_count > 0 %}
-  <article class="collection">
-    <div class="collection-head">
-      <span class="collection-title">Exact duplicates</span>
-      <span class="badge badge-dirty">{{ duplicate_count }}</span>
-      <span class="collection-sub">identical content (64kb head + full content hash) — eliminated before similarity</span>
-    </div>
-    <div class="table-tools">
-      <input type="text" class="table-filter" id="similar-filter-dups" placeholder="filter this table…" />
-      <span class="hint" id="similar-count-dups"></span>
-    </div>
-    <div class="table-scroll">
-      <table class="compare-table">
-        <thead><tr><th>Keep (biggest file)</th><th>Exact copy</th></tr></thead>
-        <tbody id="similar-table-dups"></tbody>
-      </table>
-    </div>
-    <form method="post" action="/compare/purgatory-duplicates" id="purgatory-form-dups" class="merge-form">
-      <input type="hidden" name="pairs" value="{{ duplicates_input }}" />
-      <input type="hidden" name="b_root" value="{{ root }}" />
-      <label class="field">
-        <span>Purgatory folder</span>
-        <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-        <span class="hint">Step 1 — moves the exact extra copies out, keeping the tree layout. The keeper stays.</span>
-      </label>
-      <div class="modal-actions">
-        <button type="submit" class="btn btn-small btn-secondary">Move {{ duplicate_count }} exact copies to purgatory</button>
-      </div>
-    </form>
-  </article>
+  {% if candidate_count > 0 || duplicate_count > 0 %}
+  <p><strong>Check a pair to include it in review.</strong> Nothing moves until you confirm. Filtering unchecks pairs hidden by the filter.</p>
+  {% if candidate_count > 0 %}
+  <h3>Visual matches</h3>
+  <p>We suggest the larger file, then the one with more pixels. Check the previews because size alone can’t guarantee quality. The original on the left stays in place. Selected copies go to purgatory.</p>
+  {% let key = "rows" %}
+  {% include "similar_selection.html" %}
   {% endif %}
-
-  {% if group_count == 0 %}
-  <p class="placeholder">No near-duplicates found.</p>
+  {% include "similar_review.html" %}
   {% else %}
-  <div class="table-tools">
-    <input type="text" class="table-filter" id="similar-filter-rows" placeholder="filter this table…" />
-    <label class="field similarity-slider">
-      <span>similarity &le;</span>
-      <input type="range" id="similar-similarity-rows" min="0" max="6" value="6" />
-      <span class="hint" id="similar-similarity-rows-value">6</span>
-      <span class="hint">bits of pHash distance — lower is stricter; 0 = essentially identical structure</span>
-    </label>
-    <span class="hint" id="similar-count-rows"></span>
-  </div>
-  <div class="table-scroll">
-    <table class="compare-table">
-      <thead><tr><th>Preview</th><th>Keep (biggest file)</th><th>Copy</th><th>Verdict</th><th>Distance</th><th>Keep px</th><th>Copy px</th><th>Keep size</th><th>Copy size</th><th>Size &Delta;</th></tr></thead>
-      <tbody id="similar-table-rows"></tbody>
-    </table>
-  </div>
-
-  <form method="post" action="/compare/purgatory" id="purgatory-form" class="merge-form">
-    <input type="hidden" name="files" value="{{ candidates_input }}" />
-    <input type="hidden" name="b_root" value="{{ root }}" />
-    <label class="field">
-      <span>Purgatory folder</span>
-      <input type="text" name="purgatory" placeholder="/path/to/purgatory" />
-      <span class="hint">Moves the smaller copies out of the tree, keeping their folder layout — renamed on the same drive, otherwise copy &rarr; verify &rarr; remove; collisions renamed; empty folders pruned. The keeper stays.</span>
-    </label>
-    <div class="modal-actions">
-      <button type="submit" class="btn btn-small btn-secondary" {% if removable_count == 0 %}disabled{% endif %}>Move {{ removable_count }} candidates to purgatory</button>
-    </div>
-  </form>
+  <p class="placeholder">No matches found.</p>
   {% endif %}
-
-  <div class="toolbar-actions">
-    <a class="btn btn-secondary" href="/similar">Back to similar</a>
-  </div>
 </section>
 
 <script id="similar-rows-data" type="application/json">{{ rows_json|safe }}</script>

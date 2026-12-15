@@ -40,8 +40,45 @@ can drive it.
 | **Consolidate** | Within one year folder, merge same-date event folders (`07-30` and `07-30 Hawaii`) into one and move proven duplicates to purgatory. |
 | **Organize** | Move or copy a tree into a destination laid out by capture date, using a template such as `YYYY/MM-DD <folder description>`. Files that already exist at the destination are left where they are. |
 | **Verify** | Check that every file sits in the folder its capture date implies, and re-home the ones that don't. |
-| **Similar** | Find visually similar images (resized, recompressed, edited) by perceptual hash, within one tree or between two, and decide per row which copy to keep. |
+| **Similar** | Find visually similar images (resized, recompressed, edited) by perceptual hash, within one tree or between two, and review suggested moves into home and purgatory. |
+| **Volumes** | Inspect mounted and offline drives, refresh or clear individual caches, and back up or restore the local database. |
 | **Settings** | See where the hash database lives and what it holds; move it, tidy it, or clear it. |
+
+## Similar scan progress
+
+**Find similar** lists each tree once. Its progress rows stay visible above
+the results. Listing counts all supported media. The next row counts lossy
+images checked for visual and shallow hashes, including cache hits.
+Only potential exact matches need full verification. The visual comparison
+then uses the remaining fingerprints in memory. A row showing **No files**
+means that stage had no work.
+
+### Review Similar moves
+
+Choose home (A) and optionally a source (B). Check pairs to include them in
+review. Selecting all applies to filtered rows on every page of that table.
+Narrowing the filter drops hidden selections. Exact copies have their own
+selection. Choose one purgatory folder outside the scanned trees.
+
+Larger files rank first, then more pixels, with A winning a tie. Compare the
+previews because similar pictures can be different and size alone cannot
+guarantee quality. When several checked pairs share an A file, only the
+highest-ranked version stays at home. An incoming B lands in the matched
+A folder before the old A moves out. Other selected copies keep their
+relative paths under `A/` or `B/` in purgatory.
+
+**Review selected moves** shows the actual paths, including collision suffixes.
+Only confirming starts the moves. A changed plan requires another review.
+On failure the batch stops and reports completed moves without rolling them back.
+
+## Deep scans of large comparisons
+
+**Compare Folders** keeps the last three comparisons with potential matches in
+server memory. **Deep scan** sends a comparison ID and checks the files in
+each group. A candidate matching several destination copies counts once in
+the confirmed file list. The results show up to 500 example false positives.
+All unmatched candidates go into the originals list. After a server restart
+or if a comparison has expired, run **Compare** again.
 
 ## Merging unchanged backups
 
@@ -115,7 +152,7 @@ other. When identical copies differ only in metadata, the one with an
 embedded capture date wins, then the larger file, then the shorter name.
 
 The **Similar** tab is the exception by design: similar images are *not*
-identical, and you choose which to keep.
+identical, so review each suggestion before confirming.
 
 A move within one volume normally uses a rename. Across volumes the app
 copies the file and verifies it before removing the source. Only Merge
@@ -149,12 +186,40 @@ rather than guessed. Month-only dates go into a folder without a day: with
 
 ## The hash database
 
-Every file is hashed at most once: the 64 KB hash, the full-content
+The 64 KB hash, the full-content
 digests, the capture date and the perceptual fingerprints are stored in a
 SQLite database as soon as they are known, and reused by every tab and every
-later run until the file's size or modification time changes. Files are
+later run until the file's size or modification time changes or you request a refresh. Files are
 keyed by volume and path within it, so an external drive keeps its results
 wherever it's mounted. The database also holds the log of every move.
+
+**Volumes** shows the active database path and the shared filename for each
+drive. Older offline drives may lack a name or last-seen time until reconnected.
+To refresh a mounted volume, leave its root selected or enter a subfolder.
+**Refresh scan** updates counts after deletions and reuses unchanged hashes.
+It checks files as it walks the folder. The bar tracks previously cached
+paths, including checks for missing files at the end. New files count toward
+the running file total. The first scan has no previous total to use for a percentage.
+It shallow-scans new and changed files. The same checkbox on media scans
+checks for missing files within the scanned folders. Only confirmed missing
+paths leave the live counts. A read error alone never removes a file.
+
+Select **Ignore iPhoto and Photos libraries** to skip `iPhoto Library`,
+`.photolibrary`, `.migratedphotolibrary`, `.iphotolibrary` and `.photoslibrary` folders, or **Ignore
+Mac apps** to skip `.app` bundles. The choices are independent. Skipped folders
+retain their previous cache entries. Merge Backups always reads the current
+directory listing and also supports both exclusions.
+
+**Refresh shallow** rereads headers and up to 64 KB of image data. **Refresh deep** reads each
+supported media file in full. Clearing a volume's cache keeps its known paths,
+move history and actual files.
+
+Enter an absolute folder path and choose **Back up all data** to save a
+timestamped SQLite snapshot of every volume's local cache and move history.
+To reload it, enter the snapshot's full path and choose **Restore backup**.
+The app checks the backup and saves a recovery copy before replacing the
+active database contents. Restoring leaves media files, separate NAS databases
+and app settings unchanged. It cannot reverse file moves.
 
 The database lives at the path in the settings file, else
 `$DEDUPE2_CACHE`, else the default below. On start the old scan cache
@@ -169,7 +234,8 @@ alone and the app runs with an in-memory database.
 | `DEDUPE2_PORT` | `3000` (`--port` takes precedence) |
 
 Scans never enter Synology's `@eaDir` (thumbnails), `#recycle` and
-`#snapshot` folders, or DeDupe2's own `.dedupe2` folder.
+`#snapshot` folders, macOS `.Spotlight-V100`, `.Trashes` and `.Trash` folders,
+or DeDupe2's own `.dedupe2` folder.
 
 ## Synology
 

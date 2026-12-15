@@ -160,8 +160,9 @@ pub(super) struct PathRowView {
     pub path: String,
 }
 
+#[derive(serde::Serialize)]
 pub(super) struct DupRowView {
-    pub tree: String,
+    pub tree: &'static str,
     pub path: String,
 }
 
@@ -178,6 +179,7 @@ pub(super) const DEFAULT_FORMAT: &str = "YYYY/MM-DD <folder description>";
 
 pub(super) enum Msg {
     Progress(usize, usize),
+    Stage(&'static str, usize, Option<usize>),
     Done(String),
     Error(String),
 }
@@ -200,6 +202,10 @@ pub(super) fn sse_stream(
     UnboundedReceiverStream::new(rx).map(|msg| {
         let (event, data) = match msg {
             Msg::Progress(done, total) => ("progress", format!("{done} {total}")),
+            Msg::Stage(label, done, total) => (
+                "stage",
+                serde_json::json!({"label":label,"done":done,"total":total}).to_string(),
+            ),
             Msg::Done(html) => ("done", html),
             Msg::Error(e) => ("error", e),
         };

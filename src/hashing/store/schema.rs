@@ -5,7 +5,17 @@ use rusqlite::Connection;
 use super::{Result, StoreError};
 
 /// The schema version this code writes.
-pub(super) const VERSION: i64 = 2;
+pub(super) const VERSION: i64 = 3;
+
+/// Volume sightings persist even when no files were hashed. Only actual
+/// observations carry dates. File mtimes do not tell us when a disk was seen.
+const V3: &str = "
+CREATE TABLE volumes (
+    signature TEXT PRIMARY KEY,
+    mount TEXT NOT NULL,
+    seen INTEGER NOT NULL
+);
+";
 
 /// Version 2: `meta` (key/value facts about the database itself, e.g. the
 /// share id of a database the Synology hasher wrote) and `share_imports`
@@ -133,7 +143,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current < 2 {
         tx.execute_batch(V2)?;
     }
-    // Later versions: `if current < 3 { ... }` here.
+    if current < 3 {
+        tx.execute_batch(V3)?;
+    }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     Ok(())

@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use crate::exif::CreationDate;
 use crate::hashing::{HashService, Proof};
-use crate::image_reader::collect_image_files;
 use crate::scanner::scan::{scan_trees, TreeSnapshot};
 use crate::Progress;
 
@@ -383,6 +382,108 @@ pub fn deep_scan_pairs(
     }
 }
 
+/// Compare the disjoint groups produced by compare_snapshots. Keep each
+/// path once and hash in bounded batches, never build A × B path strings.
+/// Report one representative failure per unmatched B file.
+pub(crate) fn deep_scan_groups(
+    groups: &[DuplicateGroup],
+    hashing: &HashService,
+    progress: Progress,
+) -> DeepScanOutcome {
+    let total = groups.iter().map(|g| g.a.len() + g.b.len()).sum();
+    progress(0, total);
+    let mut checked = 0;
+    let mut kept = 0;
+    let mut covered = 0;
+    let mut confirmed = Vec::new();
+    let mut removed = Vec::new();
+    let mut done = 0;
+    let mut remaining = groups;
+    while !remaining.is_empty() {
+        // Keep groups intact so a match with any keeper covers the B file.
+        let mut paths = Vec::new();
+        let mut count = 0;
+        for g in remaining {
+            paths.extend(g.a.iter().chain(&g.b).cloned());
+            count += 1;
+            if paths.len() >= 4096 {
+                break;
+            }
+        }
+        let fulls = hashing.full_batch(&paths, &|n, _| progress(done + n, total));
+        done += paths.len();
+        let mut files = fulls.as_slice();
+        for g in &remaining[..count] {
+            let (a_files, rest) = files.split_at(g.a.len());
+            let (b_files, rest) = rest.split_at(g.b.len());
+            files = rest;
+            checked += g.a.len() * g.b.len();
+            // Identical A copies need only one proof per distinct B content.
+            let mut keepers = HashMap::new();
+            for (path, file) in g.a.iter().zip(a_files) {
+                if let Ok(full) = file {
+                    let (first, _, copies) = keepers
+                        .entry(full.content.id)
+                        .or_insert((path, full, 0usize));
+                    if path < *first {
+                        *first = path;
+                    }
+                    *copies += 1;
+                }
+            }
+            let all_readable = a_files.iter().all(Result::is_ok);
+            let mut decisions = HashMap::new();
+            for (path, file) in g.b.iter().zip(b_files) {
+                let mut reason = NOT_PROVEN_UNREADABLE;
+                if let Ok(b) = file {
+                    let (keeper, matches) = decisions.entry(b.content.id).or_insert_with(|| {
+                        let mut keeper: Option<&PathBuf> = None;
+                        let mut matches = 0;
+                        for (a_path, a, copies) in keepers.values() {
+                            if crate::hashing::store::contents_same_picture(&a.content, &b.content)
+                            {
+                                matches += *copies;
+                                if keeper.is_none_or(|old| *a_path < old) {
+                                    keeper = Some(*a_path);
+                                }
+                            }
+                        }
+                        (keeper, matches)
+                    });
+                    if let Some(a) = keeper {
+                        confirmed.push(DupPair {
+                            a: (*a).clone(),
+                            b: path.clone(),
+                        });
+                        kept += *matches;
+                        covered += g.a.len() - *matches;
+                        continue;
+                    }
+                    if all_readable {
+                        reason = CONTENT_DIFFERS;
+                    }
+                }
+                removed.push(RemovedPair {
+                    a: g.a[0].clone(),
+                    b: path.clone(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        remaining = &remaining[count..];
+    }
+    confirmed.sort_by(|x, y| x.b.cmp(&y.b));
+    let confirmed_b = confirmed.iter().map(|pair| pair.b.clone()).collect();
+    DeepScanOutcome {
+        checked,
+        kept,
+        covered,
+        confirmed_b,
+        confirmed,
+        removed,
+    }
+}
+
 /// Pull (year, month, day) out of any creation-date rendering.
 fn ymd_from_string(s: &str) -> Option<(u32, u32, u32)> {
     let groups: Vec<u32> = s
@@ -467,7 +568,7 @@ pub fn verify_tree_dates(
     use crate::exif::{folder_date_of, FolderDate};
 
     hashing.use_share_results(root);
-    let files = collect_image_files(root)?;
+    let files = hashing.scan_files(root)?;
     let total = files.len();
 
     // Dates come from one pass over the tree: stored dates, else in-process

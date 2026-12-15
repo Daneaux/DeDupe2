@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="panel">
+  <div class="panel-toolbar">
+    <div class="toolbar-title">
+      <h2>Volumes</h2>
+      <span id="volume-count" class="subtitle">{{ online }} mounted · {{ rows.len() }} known</span>
+    </div>
+    <a class="btn" href="/volumes">Check mounts</a>
+  </div>
+  <section class="volume-card" id="database-tools">
+    <header><h3>Current cache</h3><a href="/settings">Database settings</a></header>
+    <p><code>{{ cache_path }}</code></p>
+    <p class="hint">All volumes share one local database. A backup includes cached results, volume records and the move journal. Media files and separate NAS databases stay where they are.</p>
+    <form id="cache-backup" class="volume-actions" method="post" action="/volumes/backup">
+      <label class="field">Backup folder
+        <input name="folder" type="text" required placeholder="/Volumes/Archive/DeDupe2 backups">
+      </label>
+      <button class="btn btn-primary">Back up all data</button>
+    </form>
+    <form id="cache-restore" class="volume-actions" method="post" action="/volumes/restore">
+      <label class="field">Backup file to restore
+        <input name="path" type="text" required placeholder="/Volumes/Archive/DeDupe2 backups/dedupe2-….sqlite">
+      </label>
+      <button class="btn">Restore backup…</button>
+    </form>
+    <p class="hint">Restore replaces the current database contents after saving a recovery copy. It does not undo file moves.</p>
+  </section>
+  <p class="hint">Refresh scan checks for deleted photos and videos, reuses unchanged results and shallow-scans new or changed files. All three modes update missing file counts. Shallow reads headers and up to 64 KB of image data. Deep reads the entire file and also updates the shallow hash.</p>
+  <div id="volume-feedback" role="status"></div>
+  <progress id="volume-progress" hidden aria-label="Cached paths checked"></progress>
+  <details id="volume-errors" hidden><summary>Skipped paths (first 100)</summary><ul></ul></details>
+  <div id="volume-list">
+    {% if rows.is_empty() %}<p>No volumes recorded yet.</p>{% endif %}
+    {% for row in rows %}
+    <article class="volume-card" data-id="{{ row.id }}">
+      <header>
+        <h3>{{ row.name }}</h3>
+        {% if row.online %}<span class="badge badge-ok">Mounted</span>{% else %}<span class="badge badge-muted">Offline</span>{% endif %}
+        <span class="volume-seen">Last seen {{ row.seen }}</span>
+      </header>
+      <dl>
+        <dt>Cache file</dt><dd><code>{{ cache_file }}</code> (shared)</dd>
+        {% if let Some(share) = row.share_path %}<dt>NAS cache</dt><dd><code>{{ share }}</code></dd>{% endif %}
+        <dt>Signature</dt><dd><code>{{ row.id }}</code></dd>
+        {% if !row.path.is_empty() %}<dt>Mount path</dt><dd>{{ row.path }}</dd>{% endif %}
+      </dl>
+      <div class="volume-counts">
+        <table>
+          <thead><tr><th>Known files</th><th>Cached</th><th>Shallow</th><th>Deep</th><th>Dates checked</th><th>Perceptual</th><th>Unreadable</th></tr></thead>
+          <tbody><tr><td>{{ row.cache.known }}</td><td>{{ row.cache.cached }}</td><td>{{ row.cache.shallow }}</td><td>{{ row.cache.deep }}</td><td>{{ row.cache.dated }}</td><td>{{ row.cache.decoded }}</td><td>{{ row.cache.unreadable }}</td></tr></tbody>
+        </table>
+      </div>
+      {% if !row.cache.types.is_empty() %}
+      <details><summary>Cached file types ({{ row.cache.types.len() }})</summary>
+        <div class="volume-types">{% for (extension, n) in row.cache.types %}<span>{{ extension }} <b>{{ n }}</b></span>{% endfor %}</div>
+      </details>
+      {% endif %}
+      <form id="volume-{{ row.id }}" class="volume-actions" method="post" action="/volumes/refresh">
+        <input type="hidden" name="signature" value="{{ row.id }}">
+        {% if row.online %}
+        <div class="scan-options">{% include "scan_exclusions.html" %}</div>
+        <label class="field">Scan folder<input type="text" name="folder" required value="{{ row.path }}"></label>
+        <button class="btn btn-primary" name="mode" value="refresh">Refresh scan</button>
+        <button class="btn" name="mode" value="shallow">Refresh shallow</button>
+        <button class="btn" name="mode" value="deep">Refresh deep</button>
+        {% else %}
+        <span class="hint">Mount this volume to refresh its cache.</span>
+        {% endif %}
+        <button class="btn btn-danger" type="button" data-clear {% if row.cache.cached == 0 && row.cache.unreadable == 0 %}disabled{% endif %}>Clear cache</button>
+      </form>
+    </article>
+    {% endfor %}
+  </div>
+  <p class="hint">Cached counts each file once. Scan types overlap. Totals include previous results for libraries and apps excluded from the latest scan. Older records may lack a name or timestamp. Clearing a cache keeps files, known paths and move history.</p>
+</section>
+<script src="/static/volumes.js?v=4"></script>
+{% endblock %}

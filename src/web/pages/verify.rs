@@ -35,6 +35,7 @@ struct VerifyFormTemplate {
 #[derive(Template)]
 #[template(path = "verify_result.html")]
 struct VerifyResultTemplate {
+    options: crate::image_reader::ScanOptions,
     root: String,
     total: usize,
     ok: usize,
@@ -47,11 +48,15 @@ struct VerifyResultTemplate {
 
 #[derive(serde::Deserialize)]
 struct VerifyForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     root: String,
 }
 
 #[derive(serde::Deserialize)]
 struct RehomeForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     mismatches: String,
     root: String,
     format: Option<String>,
@@ -95,13 +100,14 @@ async fn verify_run(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, 0);
-        match verify_tree_dates(&root, &state.hashing, &progress) {
+        match verify_tree_dates(&root, &hashing, &progress) {
             Ok(outcome) => {
-                let html = render_verify(&outcome, &root_str);
+                let html = render_verify(&outcome, &root_str, form.options);
                 let _ = done_tx.send(Msg::Done(html));
             }
             Err(e) => {
@@ -113,7 +119,11 @@ async fn verify_run(
     Ok(Sse::new(sse_stream(rx)).keep_alive(KeepAlive::default()))
 }
 
-fn render_verify(outcome: &VerifyOutcome, root: &str) -> String {
+fn render_verify(
+    outcome: &VerifyOutcome,
+    root: &str,
+    options: crate::image_reader::ScanOptions,
+) -> String {
     let mismatches_json = serde_json::to_string(
         &outcome
             .mismatches
@@ -148,6 +158,7 @@ fn render_verify(outcome: &VerifyOutcome, root: &str) -> String {
     .unwrap_or_else(|_| "[]".into());
 
     let tpl = VerifyResultTemplate {
+        options,
         root: root.to_string(),
         total: outcome.total,
         ok: outcome.ok,
@@ -200,15 +211,16 @@ async fn verify_rehome(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
         progress(0, mismatches.len());
         let plans = plan_rehome(&mismatches, &root, &format);
-        let outcome = rehome_verified(&plans, &state.hashing, &progress);
+        let outcome = rehome_verified(&plans, &hashing, &progress);
 
         // Prove it: re-verify the tree after the re-home.
-        let reverified = match verify_tree_dates(&root, &state.hashing, &progress) {
+        let reverified = match verify_tree_dates(&root, &hashing, &progress) {
             Ok(v) => v,
             Err(e) => {
                 let _ = done_tx.send(Msg::Error(e.to_string()));

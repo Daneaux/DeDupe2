@@ -56,6 +56,8 @@ struct SetTreeRowView {
 
 #[derive(serde::Deserialize)]
 struct SetForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     a: String,
     candidates: String,
 }
@@ -104,13 +106,14 @@ async fn sets_run(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        let before = state.hashing.stats();
-        match compare_sets(&a, &candidates, &state.hashing, &progress) {
+        let before = hashing.stats();
+        match compare_sets(&a, &candidates, &hashing, &progress) {
             Ok(cmp) => {
-                let after = state.hashing.stats();
+                let after = hashing.stats();
                 let cache_reused = after.reused.saturating_sub(before.reused);
                 let cache_computed = after.computed.saturating_sub(before.computed);
                 let html = render_sets(&cmp, &a_str, cache_reused, cache_computed);

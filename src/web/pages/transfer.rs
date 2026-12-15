@@ -34,6 +34,7 @@ pub(super) fn routes() -> Router<AppState> {
             "/compare/purgatory-duplicates",
             post(compare_purgatory_duplicates),
         )
+        .layer(super::large_compare_form())
 }
 
 #[derive(Template)]

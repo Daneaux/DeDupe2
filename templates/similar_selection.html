@@ -1,0 +1,21 @@
+<div class="table-tools">
+  <button type="button" class="btn btn-small btn-secondary" id="select-{{ key }}">Select all filtered pairs (all pages)</button>
+  <button type="button" class="btn btn-small btn-secondary" id="clear-{{ key }}" disabled>Clear selection</button>
+  <span id="selected-{{ key }}" aria-live="polite">0 selected</span>
+  <input type="text" class="table-filter" id="similar-filter-{{ key }}" placeholder="Filter by path…" />
+  {% if key != "dups" %}
+  <label class="similarity-slider">
+    Max distance
+    <input type="range" id="similar-similarity-{{ key }}" min="0" max="6" value="6" />
+    <span id="similar-similarity-{{ key }}-value">6</span>
+    <span class="hint">Lower is stricter</span>
+  </label>
+  {% endif %}
+  <span class="hint" id="similar-count-{{ key }}"></span>
+</div>
+<div class="table-scroll">
+  <table class="compare-table">
+    <thead><tr><th>Include</th>{% if key != "dups" %}<th>Suggestion</th><th>Preview</th><th>Size &Delta;</th>{% else %}<th>Original</th><th>Copy to purgatory</th>{% endif %}</tr></thead>
+    <tbody id="similar-table-{{ key }}"></tbody>
+  </table>
+</div>

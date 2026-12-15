@@ -37,6 +37,7 @@ struct ConsolidateFormTemplate {
 #[derive(Template)]
 #[template(path = "consolidate_preview.html")]
 struct ConsolidatePreviewTemplate {
+    options: crate::image_reader::ScanOptions,
     dir: String,
     purgatory: String,
     foldings: usize,
@@ -61,6 +62,8 @@ struct ConsolidateEntryView {
 
 #[derive(serde::Deserialize)]
 struct ConsolidateForm {
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
     dir: String,
     purgatory: Option<String>,
 }
@@ -93,12 +96,13 @@ async fn consolidate_preview(
     let done_tx = tx.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        match preview_consolidate_events(&dir, purgatory.as_deref(), &state.hashing, &progress) {
+        match preview_consolidate_events(&dir, purgatory.as_deref(), &hashing, &progress) {
             Ok(plan) => {
-                let html = render_consolidate_preview(&plan, &dir_str);
+                let html = render_consolidate_preview(&plan, &dir_str, form.options);
                 let _ = done_tx.send(Msg::Done(html));
             }
             Err(e) => {
@@ -137,10 +141,11 @@ async fn consolidate_run(
     let purgatory_render = purgatory_resolved.clone();
 
     tokio::task::spawn_blocking(move || {
+        let hashing = state.hashing.for_scan(form.options);
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        match consolidate_events(&dir, purgatory.as_deref(), &state.hashing, &progress) {
+        match consolidate_events(&dir, purgatory.as_deref(), &hashing, &progress) {
             Ok(outcome) => {
                 let html = render_consolidate_done(&outcome, &purgatory_render);
                 let _ = done_tx.send(Msg::Done(html));
@@ -154,7 +159,11 @@ async fn consolidate_run(
     Ok(Sse::new(sse_stream(rx)).keep_alive(KeepAlive::default()))
 }
 
-fn render_consolidate_preview(plan: &ConsolidationPlan, dir: &str) -> String {
+fn render_consolidate_preview(
+    plan: &ConsolidationPlan,
+    dir: &str,
+    options: crate::image_reader::ScanOptions,
+) -> String {
     let mut entries = Vec::new();
     let mut purged_total = 0usize;
     for e in &plan.entries {
@@ -173,6 +182,7 @@ fn render_consolidate_preview(plan: &ConsolidationPlan, dir: &str) -> String {
     }
 
     let tpl = ConsolidatePreviewTemplate {
+        options,
         dir: dir.to_string(),
         purgatory: to_string(&plan.purgatory),
         foldings: entries.len(),

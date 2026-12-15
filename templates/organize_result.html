@@ -43,6 +43,7 @@
   </div>
 
   <form method="post" action="/organize/run" id="organize-move-form" class="merge-form">
+    {% include "scan_hidden.html" %}
     <input type="hidden" name="files" value="{{ files_input }}" />
     <input type="hidden" name="dates" value="{{ dates_input }}" />
     <label class="field">

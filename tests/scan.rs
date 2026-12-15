@@ -152,7 +152,7 @@ fn scan_reports_progress_once_per_file_across_roots() {
 }
 
 #[test]
-fn walker_skips_synology_and_dedupe2_folders() {
+fn walker_skips_system_and_dedupe2_folders() {
     use dedupe2::image_reader::collect_image_files;
 
     let dir = tempfile::tempdir().unwrap();
@@ -164,6 +164,9 @@ fn walker_skips_synology_and_dedupe2_folders() {
     write_file(root, "#recycle/2019/old.jpg", &jpg);
     write_file(root, "#snapshot/GMT+01-2024.01.01/2020/a.jpg", &jpg);
     write_file(root, ".dedupe2/stray.jpg", &jpg);
+    write_file(root, ".Spotlight-V100/index.jpg", &jpg);
+    write_file(root, ".Trashes/501/deleted.jpg", &jpg);
+    write_file(root, "user/.Trash/deleted.jpg", &jpg);
     // Matched case-insensitively.
     write_file(root, "2021/@EADIR/c.jpg", &jpg);
     // Names that only look similar are kept.

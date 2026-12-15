@@ -141,6 +141,9 @@ impl HashService {
             Ok(None) => return ShareImport::NotAShare,
             Err(e) => return ignored(format!("can't name {}: {e}", root.display())),
         };
+        if let Err(e) = self.store().record_volume(&volume, &share_root) {
+            tracing::warn!("Cannot record volume sighting: {e}");
+        }
         if !volume.as_str().starts_with("share:") {
             return ShareImport::NotAShare;
         }
@@ -183,12 +186,22 @@ impl HashService {
             return ShareImport::Busy(format!("{} changed while it was read", db.display()));
         }
 
+        // An import stats each matching path, even before the media walk.
+        // Exclude bundles here too and leave partial imports eligible for a
+        // later scan with the filters off.
+        let mut rows = share.rows;
+        let all_rows = rows.len();
+        rows.retain(|row| {
+            !Path::new(&row.rel_path)
+                .parent()
+                .is_some_and(|dir| self.options.excludes_tree(dir))
+        });
+        let complete = rows.len() == all_rows;
         let mut report = ShareImportReport {
-            rows: share.rows.len(),
+            rows: rows.len(),
             ..Default::default()
         };
-        let matches: Vec<RowMatch> = share
-            .rows
+        let matches: Vec<RowMatch> = rows
             .into_par_iter()
             .map(|row| match_row(&share_root, &volume, row, tolerance))
             .collect();
@@ -205,8 +218,10 @@ impl HashService {
             Ok(stats) => stats,
             Err(e) => return ignored(format!("importing {}: {e}", db.display())),
         };
-        if let Err(e) = self.store().mark_share_imported(&volume, &prefix, stamp) {
-            return ignored(e.to_string());
+        if complete {
+            if let Err(e) = self.store().mark_share_imported(&volume, &prefix, stamp) {
+                return ignored(e.to_string());
+            }
         }
         ShareImport::Imported(report)
     }

@@ -7,17 +7,17 @@
   </div>
 
   {% if removed.len() == 0 %}
-  <p class="placeholder">No false positives — every duplicate pair was confirmed by a full comparison.</p>
+  <p class="placeholder">Every candidate file matched at least one destination file.</p>
   {% else %}
   <article class="collection">
     <div class="collection-head">
       <span class="collection-title">Removed false positives</span>
       <span class="badge badge-dirty">{{ removed_count }}</span>
-      <span class="collection-sub">not duplicates &mdash; these files were added to originals</span>
+      <span class="collection-sub">Added to originals. {% if removed_count > 500 %}Showing the first 500.{% endif %}</span>
     </div>
     <div class="table-scroll">
       <table class="compare-table">
-        <thead><tr><th>Destination (A)</th><th>Candidate (B)</th><th>Why removed</th></tr></thead>
+        <thead><tr><th>Example destination (A)</th><th>Candidate (B)</th><th>Why removed</th></tr></thead>
         <tbody>
           {% for p in removed %}
           <tr class="row-b">

@@ -25,7 +25,13 @@
     return Array.from(form.elements).filter(isTrackable);
   }
 
+  // Keep exclusions scoped to the tool or volume. Refresh and destructive
+  // confirmation checkboxes must keep their normal defaults.
   function restoreForm(form) {
+    form.querySelectorAll("[data-remember-exclusion]").forEach((box) => {
+      const saved = localStorage.getItem(VALUES_PREFIX + fieldKey(form, box));
+      if (saved !== null) box.checked = saved === "true";
+    });
     fieldsOf(form).forEach((el) => {
       const saved = localStorage.getItem(VALUES_PREFIX + fieldKey(form, el));
       if (saved === null) return;
@@ -50,9 +56,10 @@
   // Persist values as they are typed (delegated: works on all pages).
   document.addEventListener("input", function (e) {
     const el = e.target;
-    if (!el.form || !isTrackable(el)) return;
+    const exclusion = el.hasAttribute("data-remember-exclusion");
+    if (!el.form || (!exclusion && !isTrackable(el))) return;
     try {
-      localStorage.setItem(VALUES_PREFIX + fieldKey(el.form, el), el.value);
+      localStorage.setItem(VALUES_PREFIX + fieldKey(el.form, el), exclusion ? String(el.checked) : el.value);
     } catch (err) {
       /* storage full — values are a convenience, ignore */
     }

@@ -31,3 +31,4 @@ pub mod store;
 pub use digest::Digest;
 pub use extract::{FullRecord, ShallowRecord, SHALLOW_PREFIX};
 pub use service::{HashService, Proof, ServiceError};
+pub(crate) mod volumes;

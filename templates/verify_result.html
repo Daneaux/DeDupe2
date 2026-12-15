@@ -25,6 +25,7 @@
   </article>
 
   <form method="post" action="/verify/rehome" id="verify-rehome-form" class="merge-form">
+    {% include "scan_hidden.html" %}
     <input type="hidden" name="mismatches" id="rehome-mismatches" value="" />
     <input type="hidden" name="root" value="{{ root }}" />
     <label class="field">
