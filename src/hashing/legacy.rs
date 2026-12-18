@@ -1,11 +1,10 @@
 //! Import of the old scan cache (the bincode snapshot at
-//! `~/Library/Caches/dedupe2/scan-cache.bin`, format version 6), so work
-//! already done is never repeated.
+//! `~/Library/Caches/dedupe2/scan-cache.bin`, format version 6).
 //!
-//! The snapshot is a tree: volume key → path components → file entry. Its
-//! 64 KB and full seahash values are identical to what [`super::extract`]
-//! computes today, so they carry over as-is, validated like any stored
-//! result by size and mtime.
+//! The snapshot is a tree: volume key → path components → file entry.
+//! Keep usable shallow hashes for candidate discovery. Legacy full hashes
+//! can disagree with current reads, so HashService::full upgrades records
+//! missing BLAKE3 when a file needs verification.
 //!
 //! Volume keys:
 //! - `vol:<uuid>` keys are the same strings [`super::identity`] produces,

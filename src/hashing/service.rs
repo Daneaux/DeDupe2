@@ -283,7 +283,9 @@ impl HashService {
             return self.read_full(located, row);
         }
         if let Some(content) = row.content {
-            if let Some(content) = self.store.content(content)? {
+            // Imported SeaHash-only results can disagree with a current
+            // read of identical bytes. Upgrade on demand before grouping.
+            if let Some(content) = self.store.content(content)?.filter(|c| c.bytes.is_some()) {
                 self.count(true);
                 return Ok(Full {
                     located,

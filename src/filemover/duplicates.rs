@@ -164,6 +164,41 @@ mod tests {
 
     fn no_progress(_: usize, _: usize) {}
 
+    #[test]
+    fn legacy_full_hash_does_not_split_identical_avi_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..10)
+            .map(|i| dir.path().join(format!("{i}.AVI")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, b"RIFF\x14\0\0\0AVI LIST\x08\0\0\0movidata").unwrap();
+        }
+        let hashing = HashService::in_memory().unwrap();
+        let old = hashing.identity().locate(&paths[0]).unwrap();
+        let current = hashing.full(&paths[1]).unwrap();
+        let record = hashing.shallow(&paths[1]).unwrap().record;
+        assert!(record.decoded);
+        hashing
+            .store()
+            .import_legacy([crate::hashing::store::LegacyEntry {
+                file: old.file,
+                stat: old.stat,
+                shallow: Some(record),
+                bytes_sea: Some(current.content.bytes_sea ^ 1),
+                image_sea: Some(current.content.image_sea.unwrap() ^ 1),
+                capture_date: Some(None),
+                decoded: None,
+            }])
+            .unwrap();
+
+        assert!(hashing.shallow(&paths[0]).unwrap().reused);
+        let groups = confirmed_groups(&paths, &hashing, &no_progress);
+        assert_eq!(sorted(groups), vec![(0..10).collect::<Vec<_>>()]);
+        let upgraded = hashing.full(&paths[0]).unwrap();
+        assert!(upgraded.reused);
+        assert_eq!(upgraded.content, current.content);
+    }
+
     fn sorted(mut groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
         for g in &mut groups {
             g.sort();
