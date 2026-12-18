@@ -171,6 +171,12 @@ copies exist and differ, both are kept and the move is reported.
 ## Supported formats
 
 - **Stills:** JPEG, PNG, HEIC/HEIF, AVIF, TIFF, DNG
+- **Photoshop:** PSD and PSB. The scan hashes the document header, color data,
+  resources other than EXIF/XMP, layers, masks and composite channels.
+  Matching previews alone cannot prove equality. Thumbnail previews support
+  raw and PackBits/RLE 8-bit RGB and grayscale composites up to 32 megapixels.
+  Other encodings can still be compared. Similar keeps its existing lossy
+  image filter. Run a regular scan to discover previously skipped documents.
 - **RAW:** CR2, CR3, CRW, NEF, NRW, ARW, SR2, SRF, RAF, RW2, RWL, ORF, PEF,
   SRW, X3F, 3FR, IIQ, ERF, FFF, KDC, DCR, DCS, MEF, MOS, MRW, BAY, ARI, RAW
 - **Video:** MOV, MP4, M4V, MTS, M2TS, AVI
@@ -196,6 +202,20 @@ SQLite database as soon as they are known, and reused by every tab and every
 later run until the file's size or modification time changes or you request a refresh. Files are
 keyed by volume and path within it, so an external drive keeps its results
 wherever it's mounted. The database also holds the log of every move.
+
+**Decode failures and read errors** under each volume groups present files
+by extension and lists their paths and failure stages. Expand a format on
+a mounted drive to inspect headers. QuickTime reference movies without
+embedded media stay unresolved. DeDupe2 never follows their external aliases.
+A file with an invalid trailer can pass the shallow check and fail the full
+check. Missing files, purgatory, unchecked files and legacy entries without
+a recorded extraction attempt are excluded.
+
+**Retry failures** checks only failed paths under the selected scan folder,
+honors the library and app exclusions, and repeats the full read for files
+with deep records. It updates the cache without editing the files. The
+JPEG reader recognizes the specific “Service Unavailable” prefix followed
+by a JPEG stream. Retrying does not remove the prefix from disk.
 
 **Volumes** shows the active database path and the shared filename for each
 drive. Older offline drives may lack a name or last-seen time until reconnected.

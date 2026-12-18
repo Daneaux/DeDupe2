@@ -15,12 +15,19 @@ const SCAN_BLOCK: usize = 4096;
 
 pub(super) fn stream<R: Read + Seek>(src: &mut Src<R>) -> Parse<Stream> {
     let len = src.len();
-    if len < 2 || src.head()[..2] != [0xFF, 0xD8] {
-        return Err(Fail::Bad);
-    }
+    let start = if src.head().starts_with(&[0xff, 0xd8]) {
+        0
+    } else {
+        let offset = crate::image_reader::wrapped_jpeg_start(src.head()).ok_or(Fail::Bad)?;
+        if src.array::<2>(len - 2)? != [0xff, 0xd9] {
+            return Err(Fail::Bad);
+        }
+        offset as u64
+    };
+    let mut saw_scan = false;
     let mut x = Extents::default();
-    x.push(0, 2)?;
-    let mut i = 2u64;
+    x.push(start, 2)?;
+    let mut i = start + 2;
     let mut block = Vec::new();
     while i < len {
         let n = (len - i).min(SCAN_BLOCK as u64) as usize;
@@ -57,10 +64,14 @@ pub(super) fn stream<R: Read + Seek>(src: &mut Src<R>) -> Parse<Stream> {
             x.push(i, 2 + seg)?;
         }
         if marker == 0xDA {
+            saw_scan = true;
             x.push(i + 2 + seg, len - (i + 2 + seg))?;
             break;
         }
         i += 2 + seg;
+    }
+    if start > 0 && !saw_scan {
+        return Err(Fail::Bad);
     }
     Ok(x.stream())
 }

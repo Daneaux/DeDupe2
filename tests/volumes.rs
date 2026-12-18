@@ -550,3 +550,114 @@ async fn migrated_iphoto_entries_stay_cached_but_out_of_rescans() {
         "{last}"
     );
 }
+
+#[tokio::test]
+async fn failure_report_inspects_and_retries_only_failed_paths_in_scope() {
+    use dedupe2::hashing::ShallowRecord;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let id = VolumeId::new("vol:test");
+    let hashing = Arc::new(HashService::with_identity(
+        Store::open_in_memory().unwrap(),
+        Identity::with_root(&root, id).unwrap(),
+    ));
+    let state = AppState {
+        hashing: hashing.clone(),
+        ..AppState::in_memory()
+    };
+    let app = app_with_state(state);
+    let dir = root.join("shots");
+    fs::create_dir_all(dir.join("skip.app")).unwrap();
+    let jpeg = fs::read("tests/TestImages/jpg-exif-mod/image1.JPG").unwrap();
+    let file = dir.join("prefixed.JPG");
+    fs::write(&file, [b"Service Unavailable".as_slice(), &jpeg].concat()).unwrap();
+    let (_, old) = hashing.observe(&file).unwrap();
+    hashing
+        .store()
+        .set_shallow(
+            old.id,
+            &ShallowRecord {
+                hash: 123,
+                decoded: false,
+            },
+        )
+        .unwrap();
+    let good = dir.join("original.jpg");
+    fs::write(&good, jpeg).unwrap();
+    let original = hashing.full(&good).unwrap();
+    let empty = dir.join("empty.png");
+    let outside = root.join("outside.png");
+    let ignored = dir.join("skip.app/ignored.png");
+    for path in [&empty, &outside, &ignored] {
+        fs::write(path, []).unwrap();
+        hashing.shallow(path).unwrap();
+    }
+    let missing = dir.join("missing.gif");
+    fs::write(&missing, b"x").unwrap();
+    let gone = hashing.shallow(&missing).unwrap();
+    hashing.store().mark_gone(gone.location).unwrap();
+    let unknown = dir.join("not-scanned.jpg");
+    fs::write(&unknown, []).unwrap();
+    hashing.observe(&unknown).unwrap();
+    let mov = dir.join("reference.mov");
+    let mut data = 36u32.to_be_bytes().to_vec();
+    data.extend(b"moov");
+    data.extend(28u32.to_be_bytes());
+    data.extend(b"dref");
+    data.extend([0; 12]);
+    data.extend(b"alis");
+    data.extend([0; 4]);
+    fs::write(&mov, data).unwrap();
+    hashing.full(&mov).unwrap();
+    let html = app
+        .clone()
+        .oneshot(Request::get("/volumes").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = String::from_utf8(
+        html.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("Decode failures and read errors (5)"),
+        "{html}"
+    );
+    assert!(html.contains("png (3)") && html.contains("prefixed.JPG"));
+    assert!(!html.contains("missing.gif") && !html.contains("not-scanned.jpg"));
+    let (status, details) = post(
+        &app,
+        "/volumes/diagnose",
+        "signature=vol:test&extension=mov".into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(details.contains("external alias"), "{details}");
+    let (status, body) = post(
+        &app,
+        "/volumes/refresh",
+        format!(
+            "signature=vol:test&folder={}&mode=retry&ignore_apps=on",
+            dir.display()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("\"scanned\":3")
+            && body.contains("\"recovered\":1")
+            && body.contains("\"failed\":2"),
+        "{body}"
+    );
+    assert!(hashing.shallow(&file).unwrap().reused);
+    let recovered = hashing.full(&file).unwrap();
+    assert!(original.content.image_data.is_some());
+    assert_eq!(recovered.content.image_data, original.content.image_data);
+    assert_ne!(recovered.content.bytes, original.content.bytes);
+    assert!(dedupe2::image_reader::thumbnail_jpeg(&file).is_some());
+    assert!(hashing.full(&good).unwrap().reused);
+}

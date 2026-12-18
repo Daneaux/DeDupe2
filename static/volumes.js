@@ -25,6 +25,9 @@
             li.textContent = message;
             return li;
           }));
+          if (record.result.retry) {
+            return scanned + " retried · " + record.result.recovered + " recovered · " + failed + " still unresolved";
+          }
           return scanned + " checked · " + reused + " reused · " + (scanned - reused) +
             " hashed · " + failed + " skipped · " + missing + " missing" +
             (excluded_paths ? " · " + excluded_paths + " cached paths excluded from this scan" : "");
@@ -103,6 +106,33 @@
       run("backup", data);
     }
   });
+
+  // The volume inventory is cache-only. Inspect just the expanded format
+  // when the drive is online. Never request a client-supplied file path.
+  list.addEventListener("toggle", async event => {
+    const group = event.target;
+    if (!group.matches(".volume-format") || !group.open || group.dataset.loading) return;
+    const form = group.closest(".volume-card").querySelector("form");
+    if (!form.elements.namedItem("folder")) return;
+    const status = group.querySelector('[role="status"]');
+    group.dataset.loading = "true";
+    status.textContent = "Inspecting headers…";
+    try {
+      const body = new URLSearchParams(new FormData(form));
+      body.set("extension", group.dataset.format);
+      const response = await fetch("/volumes/diagnose", {method: "POST", body});
+      if (!response.ok) throw new Error(await response.text());
+      const reasons = await response.json();
+      for (const cell of group.querySelectorAll("[data-issue]")) {
+        cell.textContent = reasons[cell.dataset.issue] || "Cache changed. Check mounts to refresh.";
+      }
+      status.textContent = "";
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      delete group.dataset.loading;
+    }
+  }, true);
 
   list.addEventListener("submit", event => {
     event.preventDefault();

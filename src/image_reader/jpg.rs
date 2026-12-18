@@ -4,8 +4,40 @@ use std::path::Path;
 use super::types::ReadLimit;
 use super::types::{ImageData, ImageReaderError, PixelData};
 
+// Some exports start with an HTTP error immediately followed by the
+// original JPEG. Never search arbitrarily for embedded thumbnails.
+const ERROR_PREFIX: &[u8] = b"Service Unavailable";
+const WRAPPED_HEAD: usize = ERROR_PREFIX.len() + 3;
+
+pub(crate) fn wrapped_jpeg_start(head: &[u8]) -> Option<usize> {
+    head.strip_prefix(ERROR_PREFIX)?
+        .starts_with(&[0xff, 0xd8, 0xff])
+        .then_some(ERROR_PREFIX.len())
+}
+
+pub(crate) fn is_wrapped_jpeg(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; WRAPPED_HEAD];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && wrapped_jpeg_start(&head).is_some()
+}
+
 pub fn decode(path: &Path) -> Result<ImageData, ImageReaderError> {
-    let img = image::open(path).map_err(|e| ImageReaderError::new(e.to_string()))?;
+    let img = image::open(path)
+        .or_else(|original| {
+            use std::io::Read;
+            let mut file = std::fs::File::open(path)?;
+            let mut head = [0u8; WRAPPED_HEAD];
+            if file.read_exact(&mut head).is_err() || wrapped_jpeg_start(&head).is_none() {
+                return Err(original);
+            }
+            let mut bytes = head[ERROR_PREFIX.len()..].to_vec();
+            file.read_to_end(&mut bytes)?;
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+        })
+        .map_err(|e| ImageReaderError::new(e.to_string()))?;
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();
 

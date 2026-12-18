@@ -9,6 +9,7 @@ mod archive;
 mod schema;
 mod share;
 mod volumes;
+pub(crate) use volumes::MediaFailure;
 pub use volumes::VolumeSummary;
 #[cfg(test)]
 mod tests;

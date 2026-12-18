@@ -136,8 +136,9 @@ fn deep_scan_never_confirms_a_pair_it_cannot_read() {
     assert!(outcome.confirmed.is_empty());
     assert_eq!(outcome.removed.len(), 1);
     assert_eq!(
-        outcome.removed[0].reason, "content differs",
-        "readable but undecodable files are compared by their bytes"
+        outcome.removed[0].reason,
+        dedupe2::scanner::compare::NOT_PROVEN_MEDIA,
+        "different file bytes cannot prove distinct pictures when image extraction failed"
     );
 }
 

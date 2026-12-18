@@ -286,6 +286,13 @@ pub struct DeepScanOutcome {
 pub const CONTENT_DIFFERS: &str = "content differs";
 /// Why a deep scan removes a pair it could not decide: never confirmed.
 pub const NOT_PROVEN_UNREADABLE: &str = "not proven: unreadable";
+pub const NOT_PROVEN_MEDIA: &str = "not proven: incomplete media extraction";
+
+// Equal file bytes still prove an exact copy. Different file bytes alone
+// cannot establish different pictures if the full media stream was lost.
+fn has_media(file: &crate::hashing::service::Full) -> bool {
+    file.content.image_data.is_some() || file.content.image_sea.is_some()
+}
 
 /// Re-verify each duplicate pair by its full content: the hashing service's
 /// full results for both files (one read per file, ever) and its proof
@@ -319,7 +326,10 @@ pub fn deep_scan_pairs(
             match (a, b) {
                 (Ok(a), Ok(b)) => match hashing.prove(a, b) {
                     Ok(Proof::Same) => None,
-                    Ok(Proof::Different) => Some(CONTENT_DIFFERS.to_string()),
+                    Ok(Proof::Different) if has_media(a) && has_media(b) => {
+                        Some(CONTENT_DIFFERS.to_string())
+                    }
+                    Ok(Proof::Different) => Some(NOT_PROVEN_MEDIA.to_string()),
                     Err(e) => Some(format!("{NOT_PROVEN_UNREADABLE} ({e})")),
                 },
                 _ => Some(NOT_PROVEN_UNREADABLE.to_string()),
@@ -432,6 +442,7 @@ pub(crate) fn deep_scan_groups(
                 }
             }
             let all_readable = a_files.iter().all(Result::is_ok);
+            let complete = a_files.iter().all(|f| f.as_ref().is_ok_and(has_media));
             let mut decisions = HashMap::new();
             for (path, file) in g.b.iter().zip(b_files) {
                 let mut reason = NOT_PROVEN_UNREADABLE;
@@ -460,7 +471,11 @@ pub(crate) fn deep_scan_groups(
                         continue;
                     }
                     if all_readable {
-                        reason = CONTENT_DIFFERS;
+                        reason = if complete && has_media(b) {
+                            CONTENT_DIFFERS
+                        } else {
+                            NOT_PROVEN_MEDIA
+                        };
                     }
                 }
                 removed.push(RemovedPair {

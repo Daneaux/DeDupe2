@@ -17,11 +17,14 @@ pub(crate) enum Mode {
     Refresh,
     Shallow,
     Deep,
+    Retry,
 }
 
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Refresh {
     pub scanned: usize,
+    pub recovered: usize,
+    pub retry: bool,
     pub reused: usize,
     pub failed: usize,
     pub missing: usize,
@@ -85,6 +88,9 @@ impl HashService {
             return Err("The selected folder is inside an ignored library or app.".into());
         }
         self.note_volume(&folder);
+        if matches!(mode, Mode::Retry) {
+            return self.retry_failures(id, &folder, &location.file.rel_path, progress);
+        }
         let mut report = Refresh::default();
         progress("Loading cached paths", 0, 0, 0, &folder);
         let mut cached = self.cached_paths(&location)?;
@@ -124,7 +130,7 @@ impl HashService {
             if media {
                 cached.seen(&folder, &location.file.rel_path, path);
                 match self.refresh_file(path, id, mode) {
-                    Ok(()) => report.scanned += 1,
+                    Ok(_) => report.scanned += 1,
                     Err(e) => report.skip(format!("{}: {e}", path.display())),
                 }
             }
@@ -145,6 +151,56 @@ impl HashService {
         })?;
         progress("Finishing", total, total, report.scanned, &folder);
         report.reused = self.stats().reused;
+        Ok(report)
+    }
+
+    fn retry_failures(
+        &self,
+        id: &VolumeId,
+        folder: &Path,
+        prefix: &str,
+        mut progress: impl FnMut(&str, usize, usize, usize, &Path),
+    ) -> Result<Refresh, String> {
+        let mut report = Refresh {
+            retry: true,
+            ..Default::default()
+        };
+        let mut failures = self
+            .store()
+            .media_failures(Some(id))
+            .map_err(|e| e.to_string())?
+            .remove(id)
+            .unwrap_or_default();
+        failures.retain(|item| {
+            let path = Path::new(&item.path);
+            path.starts_with(prefix) && !self.options.excludes_tree(path)
+        });
+        let total = failures.len();
+        let mut last = std::time::Instant::now();
+        for (i, item) in failures.into_iter().enumerate() {
+            if i == 0 || last.elapsed().as_millis() > 150 {
+                progress("Retrying failures", i, total, i, Path::new(&item.path));
+                last = std::time::Instant::now();
+            }
+            let attempt = (|| {
+                let path = self.failure_path(id, folder, &item)?;
+                let outcome = self.refresh_file(
+                    &path,
+                    id,
+                    if item.deep { Mode::Deep } else { Mode::Shallow },
+                );
+                if !outcome.map_err(|e| e.to_string())? {
+                    return Err(super::diagnostics::explain(&path, &item));
+                }
+                Ok::<_, String>(())
+            })();
+            report.scanned += 1;
+            match attempt {
+                Ok(()) => report.recovered += 1,
+                Err(e) => report.skip(format!("{} — {e}", item.path)),
+            }
+        }
+        progress("Finished retry", total, total, total, folder);
         Ok(report)
     }
 

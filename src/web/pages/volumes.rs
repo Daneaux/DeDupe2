@@ -1,5 +1,9 @@
 use super::{RestoreGate, VolumeLock as Lock};
-use std::path::{Path, PathBuf};
+use crate::hashing::store::MediaFailure;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     hashing::{identity::VolumeId, store::VolumeSummary},
@@ -20,6 +24,7 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/volumes", get(page))
         .route("/volumes/clear", post(clear))
+        .route("/volumes/diagnose", post(diagnose))
         .route("/volumes/refresh", post(refresh))
         .route("/volumes/backup", post(backup))
 }
@@ -42,6 +47,8 @@ struct Row {
     online: bool,
     seen: String,
     cache: VolumeSummary,
+    failure_count: usize,
+    failures: BTreeMap<String, Vec<MediaFailure>>,
     share_path: Option<String>,
 }
 
@@ -55,6 +62,10 @@ fn inventory(state: &AppState) -> Result<Volumes, String> {
             .map_err(|e| e.to_string())?;
     }
     let mut rows = Vec::new();
+    let mut issues = hashing
+        .store()
+        .media_failures(None)
+        .map_err(|e| e.to_string())?;
     for (id, cache) in hashing
         .store()
         .volume_summaries()
@@ -94,7 +105,19 @@ fn inventory(state: &AppState) -> Result<Volumes, String> {
             .map(|root| crate::hashing::share::share_db_path(root))
             .filter(|path| path.is_file())
             .map(|path| path.display().to_string());
+        let entries = issues.remove(&id).unwrap_or_default();
+        let failure_count = entries.len();
+        let mut failures: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for mut issue in entries {
+            issue.path = Path::new(path).join(&issue.path).display().to_string();
+            failures
+                .entry(issue.extension.clone())
+                .or_default()
+                .push(issue);
+        }
         rows.push(Row {
+            failure_count,
+            failures,
             share_path,
             id: key.to_owned(),
             name: name.to_owned(),
@@ -266,4 +289,52 @@ pub(super) async fn restore(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map(Json)
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+#[derive(serde::Deserialize)]
+struct Diagnose {
+    signature: String,
+    extension: String,
+    #[serde(flatten)]
+    options: crate::image_reader::ScanOptions,
+}
+
+// The client supplies a volume and format only. Resolve each live cache
+// entry against the current mount before opening it for header inspection.
+async fn diagnose(
+    State(state): State<AppState>,
+    Form(form): Form<Diagnose>,
+) -> Result<Json<BTreeMap<i64, String>>, Error> {
+    tokio::task::spawn_blocking(move || {
+        let id = VolumeId::new(form.signature);
+        let hashing = &state.hashing;
+        let root = hashing.identity().mounted_roots().remove(&id).ok_or((
+            StatusCode::CONFLICT,
+            "Volume offline. Check mounts.".to_string(),
+        ))?;
+        let entries = hashing
+            .store()
+            .media_failures(Some(&id))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .remove(&id)
+            .unwrap_or_default();
+        let mut reasons = BTreeMap::new();
+        for issue in entries
+            .into_iter()
+            .filter(|f| f.extension == form.extension)
+        {
+            let reason = if form.options.excludes_tree(Path::new(&issue.path)) {
+                "Skipped by scan exclusions".into()
+            } else {
+                match hashing.failure_path(&id, &root, &issue) {
+                    Ok(path) => crate::hashing::diagnostics::explain(&path, &issue),
+                    Err(e) => e,
+                }
+            };
+            reasons.insert(issue.id, reason);
+        }
+        Ok(Json(reasons))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }

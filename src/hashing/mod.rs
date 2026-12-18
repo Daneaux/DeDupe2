@@ -17,6 +17,7 @@
 //! Proving two files identical compares stored full digests; nothing is
 //! re-read.
 
+pub(crate) mod diagnostics;
 pub mod digest;
 // Private: only the service reads file content to identify it. Outside
 // `hashing` the compiler rejects any call to the extractors.

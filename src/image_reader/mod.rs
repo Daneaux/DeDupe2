@@ -4,8 +4,10 @@ mod heic;
 #[cfg(test)]
 mod isobmff;
 mod jpg;
+pub(crate) use jpg::{is_wrapped_jpeg, wrapped_jpeg_start};
 mod movie;
 mod phash;
+pub(crate) mod photoshop;
 mod png;
 mod raster;
 mod raw;
@@ -35,6 +37,7 @@ mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileType {
+    Photoshop,
     Jpg,
     Heic,
     Movie,
@@ -79,6 +82,7 @@ fn read_image_inner(path: &Path) -> Result<ImageData, ImageReaderError> {
 
 fn dispatch_read_image(path: &Path, kind: FileType) -> Result<ImageData, ImageReaderError> {
     match kind {
+        FileType::Photoshop => photoshop::decode(path),
         FileType::Jpg => jpg::decode(path),
         FileType::Png => png::decode(path),
         FileType::Raster => raster::decode(path),
@@ -172,6 +176,7 @@ fn detect_file_type(path: &Path) -> Result<FileType, ImageReaderError> {
             "heic" | "heif" | "avif" => Ok(FileType::Heic),
             e if VIDEO_EXTENSIONS.contains(&e) => Ok(FileType::Movie),
             e if RAW_EXTENSIONS.contains(&e) => Ok(FileType::Raw),
+            "psd" | "psb" => Ok(FileType::Photoshop),
             "png" => Ok(FileType::Png),
             "jpg" | "jpeg" => Ok(FileType::Jpg),
             e if IMAGE_EXTENSIONS.contains(&e) => Ok(FileType::Raster),
@@ -302,7 +307,7 @@ pub fn is_video(path: &Path) -> bool {
 pub fn is_supported_image(path: &Path) -> bool {
     match extension_of(path) {
         Some(ext) => {
-            ext == "heic"
+            matches!(ext.as_str(), "psd" | "psb" | "heic")
                 || ext == "heif"
                 || RAW_EXTENSIONS.contains(&ext.as_str())
                 || IMAGE_EXTENSIONS.contains(&ext.as_str())

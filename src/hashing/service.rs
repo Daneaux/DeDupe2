@@ -114,16 +114,19 @@ pub struct HashService {
     identity: Arc<Identity>,
     pub(crate) options: ScanOptions,
     sightings: Mutex<HashMap<VolumeId, Instant>>,
-    // Retry old TIFF raw-prefix fallbacks once per unchanged file per
+    // Retry old TIFF and JPEG raw-prefix fallbacks once per unchanged file per
     // service. Successful retries persist in the normal decoded cache.
-    checked_tiffs: Arc<Mutex<HashMap<LocationId, FileStat>>>,
+    checked_fallbacks: Arc<Mutex<HashMap<LocationId, FileStat>>>,
     reused: AtomicUsize,
     computed: AtomicUsize,
 }
 
-fn is_tiff(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff"))
+fn retryable_format(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["tif", "tiff", "jpg", "jpeg"]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+    })
 }
 
 impl HashService {
@@ -139,7 +142,7 @@ impl HashService {
             identity: Arc::new(identity),
             options: ScanOptions::default(),
             sightings: Mutex::default(),
-            checked_tiffs: Default::default(),
+            checked_fallbacks: Default::default(),
             reused: AtomicUsize::new(0),
             computed: AtomicUsize::new(0),
         }
@@ -152,7 +155,7 @@ impl HashService {
             identity: self.identity.clone(),
             options,
             sightings: Mutex::default(),
-            checked_tiffs: self.checked_tiffs.clone(),
+            checked_fallbacks: self.checked_fallbacks.clone(),
             reused: AtomicUsize::new(0),
             computed: AtomicUsize::new(0),
         }
@@ -223,10 +226,28 @@ impl HashService {
         Ok((located, row))
     }
 
-    fn retry_tiff(&self, located: &Located, row: &LocationRow) -> bool {
-        row.shallow.is_some_and(|s| !s.decoded)
-            && is_tiff(&located.path)
-            && self.checked_tiffs.lock().unwrap().get(&row.id) != Some(&located.stat)
+    fn retry_fallback(&self, located: &Located, row: &LocationRow) -> bool {
+        if !row.shallow.is_some_and(|s| !s.decoded)
+            || !retryable_format(&located.path)
+            || self.checked_fallbacks.lock().unwrap().get(&row.id) == Some(&located.stat)
+        {
+            return false;
+        }
+        if located
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+            && !crate::image_reader::is_wrapped_jpeg(&located.path)
+        {
+            // A cached raw JPEG hash can only improve if the new reader
+            // recognizes its prefix. Avoid rehashing unrelated failures.
+            self.checked_fallbacks
+                .lock()
+                .unwrap()
+                .insert(row.id, located.stat);
+            return false;
+        }
+        true
     }
 
     /// The shallow stage: the stored result, or headers + 64 KB read now.
@@ -236,7 +257,7 @@ impl HashService {
     }
 
     fn shallow_observed(&self, located: Located, row: LocationRow) -> Result<Shallow> {
-        if self.retry_tiff(&located, &row) {
+        if self.retry_fallback(&located, &row) {
             return self.read_shallow(located, row);
         }
         if let Some(record) = row.shallow {
@@ -261,8 +282,8 @@ impl HashService {
         };
         self.ensure_unchanged(&located)?;
         self.store.set_shallow(row.id, &record)?;
-        if !record.decoded && is_tiff(&located.path) {
-            self.checked_tiffs
+        if !record.decoded && retryable_format(&located.path) {
+            self.checked_fallbacks
                 .lock()
                 .unwrap()
                 .insert(row.id, located.stat);
@@ -279,7 +300,7 @@ impl HashService {
     /// The full stage: the stored content, or one full read now.
     pub fn full(&self, path: &Path) -> Result<Full> {
         let (located, row) = self.observe(path)?;
-        if self.retry_tiff(&located, &row) {
+        if self.retry_fallback(&located, &row) {
             return self.read_full(located, row);
         }
         if let Some(content) = row.content {
@@ -302,25 +323,28 @@ impl HashService {
     }
 
     /// Quick refresh reuses unchanged files. All modes retry read errors.
+    /// Return whether the requested media stream could be extracted.
     pub(crate) fn refresh_file(
         &self,
         path: &Path,
         volume: &VolumeId,
         mode: super::volumes::Mode,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (located, row) = self.observe_on(path, Some(volume))?;
         use super::volumes::Mode;
         match mode {
             Mode::Refresh
                 if row.shallow.is_some()
                     && row.unreadable.is_none()
-                    && !self.retry_tiff(&located, &row) =>
+                    && !self.retry_fallback(&located, &row) =>
             {
                 self.count(true);
-                Ok(())
+                Ok(row.shallow.is_some_and(|s| s.decoded))
             }
-            Mode::Deep => self.read_full(located, row).map(drop),
-            _ => self.read_shallow(located, row).map(drop),
+            Mode::Deep => self
+                .read_full(located, row)
+                .map(|f| f.content.image_data.is_some()),
+            _ => self.read_shallow(located, row).map(|s| s.record.decoded),
         }
     }
 
@@ -331,8 +355,8 @@ impl HashService {
         };
         self.ensure_unchanged(&located)?;
         let id = self.store.set_full(row.id, &record)?;
-        if !record.shallow.decoded && is_tiff(&located.path) {
-            self.checked_tiffs
+        if !record.shallow.decoded && retryable_format(&located.path) {
+            self.checked_fallbacks
                 .lock()
                 .unwrap()
                 .insert(row.id, located.stat);

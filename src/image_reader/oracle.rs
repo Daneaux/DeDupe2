@@ -92,6 +92,7 @@ fn dispatch_image_data(
     limit: ReadLimit,
 ) -> Result<Vec<u8>, ImageReaderError> {
     match kind {
+        FileType::Photoshop => Err(ImageReaderError::new("No legacy Photoshop reader")),
         FileType::Jpg => jpg::image_data(path, limit),
         FileType::Png => png::image_data(path, limit),
         FileType::Raster => raster::image_data(path, limit),

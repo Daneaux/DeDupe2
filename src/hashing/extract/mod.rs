@@ -261,6 +261,7 @@ fn full_impl<R: Read + Seek>(reader: &mut R, len: u64, name: &Path) -> io::Resul
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Photoshop,
     Jpg,
     Heic,
     Movie,
@@ -328,6 +329,15 @@ fn dispatch<R: Read + Seek>(
     limit: Limit,
 ) -> Parse<Stream> {
     let stream = match kind {
+        Kind::Photoshop => {
+            let len = src.len();
+            let mut reader = source::SrcReader::new(src);
+            let layout = crate::image_reader::photoshop::layout(&mut reader, len);
+            if let Some(e) = reader.err.take() {
+                return Err(Fail::Io(e));
+            }
+            Stream::new(Source::Extents(layout.map_err(|_| Fail::Bad)?.ranges))
+        }
         Kind::Jpg => jpeg::stream(src)?,
         Kind::Png => png::stream(src)?,
         Kind::Raster => raster::stream(src, name, RASTER_MAX)?,
@@ -388,6 +398,7 @@ fn ext_kind(name: &Path) -> Option<Kind> {
         "heic" | "heif" | "avif" => Some(Kind::Heic),
         e if VIDEO_EXTENSIONS.contains(&e) => Some(Kind::Movie),
         e if RAW_EXTENSIONS.contains(&e) => Some(Kind::Raw),
+        "psd" | "psb" => Some(Kind::Photoshop),
         "png" => Some(Kind::Png),
         "jpg" | "jpeg" => Some(Kind::Jpg),
         e if IMAGE_EXTENSIONS.contains(&e) => Some(Kind::Raster),

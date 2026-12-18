@@ -156,3 +156,61 @@ impl Store {
         })
     }
 }
+
+/// A failed extraction is different from a path never scanned. Legacy
+/// records without a full byte digest may simply lack the image field.
+#[derive(Debug)]
+pub(crate) struct MediaFailure {
+    pub id: i64,
+    pub path: String,
+    pub extension: String,
+    pub deep: bool,
+    pub stage: &'static str,
+    pub reason: String,
+}
+
+impl Store {
+    pub(crate) fn media_failures(
+        &self,
+        volume: Option<&VolumeId>,
+    ) -> Result<BTreeMap<VolumeId, Vec<MediaFailure>>> {
+        let conn = self.lock();
+        let mut stmt=conn.prepare(
+            "SELECT id,volume,rel_path,size,shallow_decoded,unreadable,content_id IS NOT NULL
+             FROM locations WHERE state='present' AND (?1 IS NULL OR volume=?1)
+             AND (unreadable IS NOT NULL OR shallow_decoded=0 OR content_id IN
+                  (SELECT id FROM contents WHERE bytes_blake3 IS NOT NULL AND image_blake3 IS NULL AND image_sea IS NULL))
+             ORDER BY rel_path")?;
+        let mut rows = stmt.query([volume.map(VolumeId::as_str)])?;
+        let mut by_volume: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(2)?;
+            let ext = Path::new(&path)
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let (stage, reason) = if let Some(message) = row.get::<_, Option<String>>(5)? {
+                ("Read", message)
+            } else if row.get::<_, i64>(3)? == 0 {
+                ("Shallow", "Empty file (0 bytes)".into())
+            } else if row.get::<_, Option<bool>>(4)? == Some(false) {
+                ("Shallow", "Could not locate image or video data".into())
+            } else {
+                ("Deep", "Full media extraction failed".into())
+            };
+            by_volume
+                .entry(VolumeId::new(row.get::<_, String>(1)?))
+                .or_default()
+                .push(MediaFailure {
+                    id: row.get(0)?,
+                    path,
+                    extension: ext,
+                    stage,
+                    reason,
+                    deep: row.get(6)?,
+                });
+        }
+        Ok(by_volume)
+    }
+}

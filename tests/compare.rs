@@ -1437,3 +1437,64 @@ fn tiff_short_offsets_upgrade_cached_fallbacks_and_match_across_folders() {
         assert_eq!(service.prove(&left, &right).unwrap(), Proof::Same);
     }
 }
+
+#[test]
+fn malformed_movie_trailer_does_not_turn_a_match_into_an_original() {
+    use dedupe2::scanner::compare::{deep_scan_pairs, DupPair, NOT_PROVEN_MEDIA};
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.mov");
+    let b = dir.path().join("b.mov");
+    let mut data = head_shared_video(b"same payload");
+    fs::write(&a, &data).unwrap();
+    data.extend(b"invalid trailer");
+    fs::write(&b, data).unwrap();
+    let service = hashing();
+    assert_eq!(
+        service.shallow(&a).unwrap().record,
+        service.shallow(&b).unwrap().record
+    );
+    let result = deep_scan_pairs(&[DupPair { a, b }], &service, &|_, _| {});
+    assert_eq!(result.removed[0].reason, NOT_PROVEN_MEDIA);
+    assert!(result.confirmed.is_empty());
+}
+
+#[test]
+fn cached_wrapped_jpeg_is_retried_without_rescuing_arbitrary_embedded_previews() {
+    use dedupe2::hashing::ShallowRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let service = hashing();
+    let bytes = sample("jpg-exif-mod/image1.JPG");
+    let plain = dir.path().join("plain.jpg");
+    fs::write(&plain, &bytes).unwrap();
+    let expected = service.full(&plain).unwrap();
+    for (prefix, name, wrapped) in [
+        ("Service Unavailable", "wrapped.JPEG", true),
+        ("Unrelated file prefix", "other.JPG", false),
+    ] {
+        let path = dir.path().join(name);
+        let data = [prefix.as_bytes(), &bytes].concat();
+        fs::write(&path, &data).unwrap();
+        let (_, row) = service.observe(&path).unwrap();
+        service
+            .store()
+            .set_shallow(
+                row.id,
+                &ShallowRecord {
+                    hash: seahash::hash(&data[..65536]),
+                    decoded: false,
+                },
+            )
+            .unwrap();
+        let found = service.shallow(&path).unwrap();
+        assert_eq!(found.reused, !wrapped);
+        assert_eq!(found.record.decoded, wrapped);
+        let full = service.full(&path).unwrap();
+        if wrapped {
+            assert_eq!(full.content.image_data, expected.content.image_data);
+            assert_ne!(full.content.bytes, expected.content.bytes);
+        } else {
+            assert!(full.content.image_data.is_none());
+        }
+        assert!(service.shallow(&path).unwrap().reused);
+    }
+}

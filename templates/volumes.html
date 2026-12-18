@@ -56,6 +56,29 @@
         <div class="volume-types">{% for (extension, n) in row.cache.types %}<span>{{ extension }} <b>{{ n }}</b></span>{% endfor %}</div>
       </details>
       {% endif %}
+      <details class="volume-failures">
+        <summary>Decode failures and read errors ({{ row.failure_count }})</summary>
+        <p class="hint">Counts include files marked present. Missing files, purgatory and unscanned paths are excluded. Deep failures passed the initial check but lack a complete media hash.</p>
+        {% if row.failure_count > 0 && row.online %}
+        <p class="hint">Expand a format to inspect file headers. Retry uses the scan folder and exclusions below and rechecks only failed entries, including full reads for previously deep-scanned files.</p>
+        {% endif %}
+        {% for (ext, items) in row.failures %}
+        <details class="volume-format" data-format="{{ ext }}">
+          <summary>{{ ext }} ({{ items.len() }})</summary>
+          <span class="hint" role="status">{% if !row.online %}Offline · showing cached reasons{% endif %}</span>
+          <div class="volume-counts">
+          <table>
+            <thead><tr><th>Stage</th><th>Reason</th><th>File path</th></tr></thead>
+            <tbody>
+            {% for issue in items %}
+              <tr><td>{{ issue.stage }}</td><td data-issue="{{ issue.id }}">{{ issue.reason }}</td><td>{{ issue.path }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          </div>
+        </details>
+        {% endfor %}
+      </details>
       <form id="volume-{{ row.id }}" class="volume-actions" method="post" action="/volumes/refresh">
         <input type="hidden" name="signature" value="{{ row.id }}">
         {% if row.online %}
@@ -64,6 +87,7 @@
         <button class="btn btn-primary" name="mode" value="refresh">Refresh scan</button>
         <button class="btn" name="mode" value="shallow">Refresh shallow</button>
         <button class="btn" name="mode" value="deep">Refresh deep</button>
+        {% if row.failure_count > 0 %}<button class="btn btn-secondary" name="mode" value="retry">Retry failures</button>{% endif %}
         {% else %}
         <span class="hint">Mount this volume to refresh its cache.</span>
         {% endif %}
@@ -74,5 +98,5 @@
   </div>
   <p class="hint">Cached counts each file once. Scan types overlap. Totals include previous results for libraries and apps excluded from the latest scan. Older records may lack a name or timestamp. Clearing a cache keeps files, known paths and move history.</p>
 </section>
-<script src="/static/volumes.js?v=4"></script>
+<script src="/static/volumes.js?v=5"></script>
 {% endblock %}
