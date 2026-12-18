@@ -1121,3 +1121,21 @@ body {
 }
 .volume-format th:nth-child(2) { width: 32%; }
 .volume-format th:last-child { width: 55%; }
+
+.event-group { gap: 0.75rem; }
+.event-group summary { cursor: pointer; font-size: 0.88rem; }
+.event-name { display: flex; align-items: center; gap: 0.5rem; }
+.event-name input { flex: 1; min-width: 0; max-width: 30rem; }
+.event-group .path, .event-group .badge { overflow-wrap: anywhere; white-space: normal; }
+.event-group [data-source] {
+  cursor: pointer;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font: inherit;
+  padding: 0.35rem 0.7rem;
+}
+.event-group [data-source]:hover,
+.event-group [aria-pressed="true"] {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+}

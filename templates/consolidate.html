@@ -5,7 +5,7 @@
   <div class="panel-toolbar">
     <div class="toolbar-title">
       <h2>Consolidate Folders</h2>
-      <span class="subtitle">Merge duplicate folders within a single year</span>
+      <span class="subtitle">Merge each day’s photos and videos into one named folder</span>
     </div>
   </div>
 
@@ -19,7 +19,7 @@
     <label class="field">
       <span>Purgatory (optional)</span>
       <input type="text" name="purgatory" placeholder="defaults to &lt;year&gt;-purgatory" />
-      <span class="hint">Removed duplicates are mirrored here.</span>
+      <span class="hint">Confirmed extra copies move here for recovery.</span>
     </label>
 
     {% include "scan_options.html" %}
@@ -36,5 +36,5 @@
 
 <div id="consolidate-result"></div>
 
-<script src="/static/consolidate.js?v=2"></script>
+<script src="/static/consolidate.js?v=3"></script>
 {% endblock %}

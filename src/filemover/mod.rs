@@ -32,6 +32,7 @@ pub(crate) mod similar_review;
 mod test_support;
 mod transfer;
 
+pub(crate) use consolidate::consolidate_named;
 pub use consolidate::{
     consolidate_events, default_event_purgatory, preview_consolidate_events, ConsolidationEntry,
     ConsolidationOutcome, ConsolidationPlan,

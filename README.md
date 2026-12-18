@@ -37,7 +37,7 @@ can drive it.
 | **Compare Folders** | Compare a library (A) against a candidate tree (B): files only in A, only in B, and in both. Run **Deep scan** to prove the matches, move proven duplicates to purgatory, and copy or move B's originals into A by capture date. |
 | **Compare Sets** | Compare one tree against several candidate trees at once: what each candidate adds and what is shared. |
 | **Merge Backups** | Preview and move missing files from multiple unchanged backups into one authority folder by filename and size. |
-| **Consolidate** | Within one year folder, merge same-date event folders (`07-30` and `07-30 Hawaii`) into one and move proven duplicates to purgatory. |
+| **Consolidate** | For each same-day group, click an existing folder name or type a new label after the fixed date. All scanned media is gathered into one folder per date, with confirmed extra copies moved to purgatory. |
 | **Organize** | Move or copy a tree into a destination laid out by capture date, using a template such as `YYYY/MM-DD <folder description>`. Files that already exist at the destination are left where they are. |
 | **Verify** | Check that every file sits in the folder its capture date implies, and re-home the ones that don't. |
 | **Similar** | Find visually similar images (resized, recompressed, edited) by perceptual hash, within one tree or between two, and review suggested moves into home and purgatory. |

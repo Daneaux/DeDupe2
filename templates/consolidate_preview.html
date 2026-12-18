@@ -2,40 +2,52 @@
   <div class="panel-toolbar">
     <div class="toolbar-title">
       <h2>Consolidate Preview</h2>
-      <span class="subtitle">{{ foldings }} folder groups · {{ purged_total }} duplicates to remove</span>
+      <span class="subtitle">{{ foldings }} date groups · {{ purged_total }} duplicates to move to purgatory</span>
     </div>
   </div>
-
   {% if entries.len() == 0 %}
   <p class="placeholder">No folders to merge (no two share the same date).</p>
   {% else %}
-  <div class="merge-groups">
-    {% for entry in entries %}
-    <article class="merge-group">
-      <div class="merge-kept">
-        <span class="badge badge-ok">Merge</span>
-        <span class="path">{{ entry.header }}</span>
-      </div>
-      <div class="merge-purged">
-        <span class="badge badge-muted">{{ entry.moved_count }} kept</span>
-      </div>
-      {% for p in entry.purged %}
-      <div class="merge-purged">
-        <span class="badge badge-dirty">Remove</span>
-        <span class="path">{{ p }}</span>
-      </div>
-      {% endfor %}
-    </article>
-    {% endfor %}
-  </div>
-  {% endif %}
-
-  <form method="post" action="/consolidate/run" id="consolidate-run-form" class="merge-form merge-confirm">
+  <p>Each group becomes one folder under <strong class="path">{{ dir }}</strong>. Click a source folder to use its name or type your own after the date. Leave the name blank to use just the date.</p>
+  <p>The chosen folder will hold one copy of each scanned photo and video, including those from subfolders. Confirmed duplicates move to <strong class="path">{{ purgatory }}</strong> for recovery. Only empty source folders are removed.</p>
+  <form method="post" action="/consolidate/run" id="consolidate-run-form">
     {% include "scan_hidden.html" %}
     <input type="hidden" name="dir" value="{{ dir }}" />
     <input type="hidden" name="purgatory" value="{{ purgatory }}" />
+    <div class="merge-groups">
+      {% for entry in entries %}
+      <article class="merge-group event-group" data-date="{{ entry.date }}">
+        <strong>{{ entry.date }} · {{ entry.sources.len() }} folders → 1 folder</strong>
+        <div class="merge-purged">
+          {% for source in entry.sources %}
+          <button type="button" class="badge badge-muted" data-source="{{ source }}" title="Use this folder as the destination">{{ source }}</button>
+          {% endfor %}
+        </div>
+        <label class="field">
+          <span>Destination folder</span>
+          <span class="event-name">
+            <code>{{ entry.date }}</code>
+            <input type="text" class="event-suffix" value="{{ entry.suffix }}" placeholder="Optional event name" maxlength="249" autocomplete="off" />
+          </span>
+        </label>
+        <div class="merge-kept">
+          <span class="badge badge-ok">{{ entry.kept_count }} kept</span>
+          <span class="path event-target" aria-live="polite"></span>
+        </div>
+        {% if entry.purged.len() > 0 %}
+        <details>
+          <summary>{{ entry.purged.len() }} confirmed duplicate{% if entry.purged.len() != 1 %}s{% endif %} → purgatory</summary>
+          {% for p in entry.purged %}
+          <div class="merge-purged"><span class="path">{{ p }}</span></div>
+          {% endfor %}
+        </details>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
     <div class="modal-actions">
-      <button type="submit" class="btn btn-primary">Consolidate now</button>
+      <button type="submit" class="btn btn-primary">Consolidate all groups</button>
     </div>
   </form>
+  {% endif %}
 </section>

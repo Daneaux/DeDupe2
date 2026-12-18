@@ -2836,3 +2836,65 @@ async fn deep_scan_does_not_promote_unverified_candidates_to_originals() {
     assert!(html.contains("name=\"originals\" value=\"\""));
     assert!(html.contains("name=\"pairs\" value=\"\""));
 }
+
+#[tokio::test]
+async fn consolidate_names_each_date_and_checks_all_choices_before_moving() {
+    let root = tempfile::tempdir().unwrap();
+    let year = root.path().join("2006");
+    let img = std::fs::read("tests/TestImages/jpg-exif-mod/image1.JPG").unwrap();
+    let other = std::fs::read("tests/TestImages/jpg-dupe-diff-size/IMG_2571.jpg").unwrap();
+    for (rel, bytes) in [
+        ("03-04 UK/a.jpg", &img),
+        ("03-04 small images/nested/a.jpg", &other),
+        ("03-04 small images/duplicate.jpg", &img),
+        ("03-05 A/b.jpg", &img),
+        ("03-05 Long/c.jpg", &other),
+    ] {
+        let p = year.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+    let router = app();
+    let form = format!("dir={}", urlencode(year.to_str().unwrap()));
+    let preview = router
+        .clone()
+        .oneshot(form_request("/consolidate/preview", form.clone()))
+        .await
+        .unwrap();
+    let html = body_string(preview.into_body()).await;
+    assert!(html.contains("data-date=\"03-04\""), "{html}");
+    assert!(html.contains("2 kept"), "{html}");
+    assert!(html.contains("1 confirmed duplicate"), "{html}");
+    assert!(html.contains("data-source=\"03-04 UK\""), "{html}");
+    let mut choices = serde_json::json!({
+        "03-04":{"sources":["03-04 small images","03-04 UK"],"suffix":"London & Bath"},
+        "03-05":{"sources":["03-05 Long","03-05 A"],"suffix":"../escape"}
+    });
+    let run = |choices: &serde_json::Value| {
+        router.clone().oneshot(form_request(
+            "/consolidate/run",
+            format!("{form}&choices={}", urlencode(&choices.to_string())),
+        ))
+    };
+    let failed = body_string(run(&choices).await.unwrap().into_body()).await;
+    assert!(failed.contains("event: error"), "{failed}");
+    assert!(year.join("03-04 UK/a.jpg").exists());
+    choices["03-05"]["suffix"] = "A".into();
+    let added = year.join("03-05 extra");
+    std::fs::create_dir(&added).unwrap();
+    let stale = body_string(run(&choices).await.unwrap().into_body()).await;
+    assert!(stale.contains("Preview again"), "{stale}");
+    assert!(year.join("03-04 UK/a.jpg").exists());
+    std::fs::remove_dir(added).unwrap();
+    let done = body_string(run(&choices).await.unwrap().into_body()).await;
+    assert!(done.contains("Consolidation Complete"), "{done}");
+    let dest = year.join("03-04 London & Bath");
+    assert!(dest.join("a.jpg").exists() && dest.join("a (1).jpg").exists());
+    assert!(root
+        .path()
+        .join("2006-purgatory/03-04 small images/duplicate.jpg")
+        .exists());
+    assert!(!year.join("03-04 small images").exists());
+    assert!(!year.join("03-04 UK").exists());
+    assert!(year.join("03-05 A/c.jpg").exists());
+}

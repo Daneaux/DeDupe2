@@ -2,26 +2,30 @@
   <div class="panel-toolbar">
     <div class="toolbar-title">
       <h2>Consolidation Complete</h2>
-      <span class="subtitle">Merged folders and removed duplicates</span>
+      <span class="subtitle">Merged same-day folders and moved duplicates to purgatory</span>
     </div>
   </div>
 
   <div class="merge-summary">
     <div class="summary-stat">
       <span class="summary-value">{{ folded }}</span>
-      <span class="summary-label">folders merged</span>
+      <span class="summary-label">date groups merged</span>
     </div>
     <div class="summary-stat">
       <span class="summary-value">{{ moved }}</span>
-      <span class="summary-label">files kept</span>
+      <span class="summary-label">files moved to destinations</span>
     </div>
     <div class="summary-stat">
       <span class="summary-value">{{ purged }}</span>
-      <span class="summary-label">duplicates removed</span>
+      <span class="summary-label">duplicates in purgatory</span>
     </div>
   </div>
 
   <dl class="merge-paths">
+    {% for destination in destinations %}
+    <dt>Destination</dt>
+    <dd class="path">{{ destination }}</dd>
+    {% endfor %}
     <dt>Purgatory</dt>
     <dd class="path">{{ purgatory }}</dd>
   </dl>

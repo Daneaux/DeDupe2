@@ -16,6 +16,7 @@ pub struct ConsolidationOutcome {
     pub folded_groups: usize,
     pub purged_files: usize,
     pub moved_files: usize,
+    pub destinations: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -27,6 +28,7 @@ pub struct ConsolidationPlan {
 #[derive(Debug)]
 pub struct ConsolidationEntry {
     pub keeper: String,
+    pub kept_count: usize,
     pub folded: Vec<String>,
     pub moved: Vec<MovePlan>,
     pub purged: Vec<MovePlan>,
@@ -44,7 +46,7 @@ pub fn preview_consolidate_events(
     hashing: &HashService,
     progress: Progress,
 ) -> Result<ConsolidationPlan, FileMoverError> {
-    consolidate_plan(dir, purgatory, hashing, progress)
+    consolidate_plan(dir, purgatory, hashing, progress, None)
 }
 
 /// Fold same-day event folders into one: unique files move into the
@@ -56,7 +58,23 @@ pub fn consolidate_events(
     hashing: &HashService,
     progress: Progress,
 ) -> Result<ConsolidationOutcome, FileMoverError> {
-    let plan = consolidate_plan(dir, purgatory, hashing, progress)?;
+    consolidate_named(dir, purgatory, hashing, progress, None)
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DestinationChoice {
+    sources: Vec<String>,
+    suffix: String,
+}
+
+pub(crate) fn consolidate_named(
+    dir: &Path,
+    purgatory: Option<&Path>,
+    hashing: &HashService,
+    progress: Progress,
+    choices: Option<HashMap<String, DestinationChoice>>,
+) -> Result<ConsolidationOutcome, FileMoverError> {
+    let plan = consolidate_plan(dir, purgatory, hashing, progress, choices)?;
     let journal = Journal::new(hashing, "consolidate");
 
     let moves_total: usize = plan
@@ -69,6 +87,7 @@ pub fn consolidate_events(
         folded_groups: 0,
         purged_files: 0,
         moved_files: 0,
+        destinations: Vec::new(),
     };
     let mut done = 0usize;
 
@@ -99,6 +118,9 @@ pub fn consolidate_events(
         for name in &entry.folded {
             remove_if_empty(&dir.join(name));
         }
+        if entry.kept_count > 0 {
+            outcome.destinations.push(dir.join(&entry.keeper));
+        }
         outcome.folded_groups += 1;
     }
 
@@ -110,6 +132,7 @@ fn consolidate_plan(
     purgatory: Option<&Path>,
     hashing: &HashService,
     progress: Progress,
+    mut choices: Option<HashMap<String, DestinationChoice>>,
 ) -> Result<ConsolidationPlan, FileMoverError> {
     let purgatory = match purgatory {
         Some(p) => p.to_path_buf(),
@@ -131,7 +154,47 @@ fn consolidate_plan(
                 .cmp(&a.name.len())
                 .then_with(|| a.name.cmp(&b.name))
         });
-        let keeper = &group[0];
+        // Resolve every choice before executing any journal operations.
+        let default = &group[0].name;
+        let date = &default[..5];
+        let stale = || FileMoverError::Other(format!("Folders for {date} changed. Preview again."));
+        let name = if let Some(names) = choices.as_mut() {
+            let choice = names.remove(date).ok_or_else(stale)?;
+            if !group.iter().map(|f| &f.name).eq(choice.sources.iter()) {
+                return Err(stale());
+            }
+            let suffix = choice.suffix.trim();
+            if suffix.contains(['/', '\\']) || suffix.chars().any(char::is_control) {
+                return Err(FileMoverError::Other(format!(
+                    "Use a single folder name for {date}."
+                )));
+            }
+            if let Some(existing) = group.iter().find(|f| f.name[5..].trim() == suffix) {
+                existing.name.clone()
+            } else if suffix.is_empty() {
+                date.to_owned()
+            } else {
+                format!("{date} {suffix}")
+            }
+        } else {
+            default.clone()
+        };
+        let destination = dir.join(&name);
+        if !group.iter().any(|f| f.name == name)
+            && (name.len() > 255
+                || destination.try_exists()?
+                || destination.is_symlink()
+                || hashing.options.excludes_tree(&destination))
+        {
+            return Err(FileMoverError::Other(format!(
+                "Cannot use {name}. Choose an available folder name."
+            )));
+        }
+        if purgatory.starts_with(&destination) || destination.starts_with(&purgatory) {
+            return Err(FileMoverError::Other(format!(
+                "Choose a purgatory folder separate from {name}."
+            )));
+        }
 
         let mut files: Vec<(PathBuf, usize)> = Vec::new();
         for (idx, folder) in group.iter().enumerate() {
@@ -167,15 +230,15 @@ fn consolidate_plan(
         // folder it is moved into.
         let mut moved = Vec::new();
         let mut final_path: HashMap<usize, PathBuf> = HashMap::new();
-        for (i, (path, origin)) in files.iter().enumerate() {
+        for (i, (path, _)) in files.iter().enumerate() {
             if keeper_of.contains_key(&i) {
                 continue;
             }
-            if *origin == 0 {
+            if path.parent() == Some(destination.as_path()) {
                 final_path.insert(i, path.clone());
             } else {
-                let unique = keep_names.claim(&keeper.path, &filename(path));
-                let target = keeper.path.join(&unique);
+                let unique = keep_names.claim(&destination, &filename(path));
+                let target = destination.join(&unique);
                 final_path.insert(i, target.clone());
                 moved.push(MovePlan {
                     source: path.clone(),
@@ -199,15 +262,25 @@ fn consolidate_plan(
             });
         }
 
-        let folded: Vec<String> = group[1..].iter().map(|f| f.name.clone()).collect();
+        let folded: Vec<String> = group
+            .iter()
+            .filter(|f| f.name != name)
+            .map(|f| f.name.clone())
+            .collect();
         entries.push(ConsolidationEntry {
-            keeper: keeper.name.clone(),
+            keeper: name,
+            kept_count: final_path.len(),
             folded,
             moved,
             purged: purged_plans,
         });
     }
 
+    if choices.is_some_and(|names| !names.is_empty()) {
+        return Err(FileMoverError::Other(
+            "Folder groups changed. Preview again.".into(),
+        ));
+    }
     Ok(ConsolidationPlan { purgatory, entries })
 }
 

@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
 use crate::filemover::{
-    consolidate_events, default_event_purgatory, preview_consolidate_events, ConsolidationOutcome,
+    consolidate_named, default_event_purgatory, preview_consolidate_events, ConsolidationOutcome,
     ConsolidationPlan,
 };
 use crate::web::common::{sse_stream, to_string, Msg};
@@ -50,13 +50,16 @@ struct ConsolidatePreviewTemplate {
 struct ConsolidateDoneTemplate {
     folded: usize,
     moved: usize,
+    destinations: Vec<String>,
     purged: usize,
     purgatory: String,
 }
 
 struct ConsolidateEntryView {
-    pub header: String,
-    pub moved_count: usize,
+    date: String,
+    suffix: String,
+    sources: Vec<String>,
+    kept_count: usize,
     pub purged: Vec<String>,
 }
 
@@ -66,6 +69,7 @@ struct ConsolidateForm {
     options: crate::image_reader::ScanOptions,
     dir: String,
     purgatory: Option<String>,
+    choices: Option<String>,
 }
 
 async fn consolidate_form() -> ConsolidateFormTemplate {
@@ -130,6 +134,17 @@ async fn consolidate_run(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
+    let choices = form
+        .choices
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid folder choices. Preview again.".to_string(),
+            )
+        })?;
     let purgatory_resolved = match &purgatory {
         Some(p) => p.clone(),
         None => default_event_purgatory(&dir),
@@ -145,7 +160,7 @@ async fn consolidate_run(
         let progress = move |done: usize, total: usize| {
             let _ = progress_tx.send(Msg::Progress(done, total));
         };
-        match consolidate_events(&dir, purgatory.as_deref(), &hashing, &progress) {
+        match consolidate_named(&dir, purgatory.as_deref(), &hashing, &progress, choices) {
             Ok(outcome) => {
                 let html = render_consolidate_done(&outcome, &purgatory_render);
                 let _ = done_tx.send(Msg::Done(html));
@@ -167,16 +182,15 @@ fn render_consolidate_preview(
     let mut entries = Vec::new();
     let mut purged_total = 0usize;
     for e in &plan.entries {
-        let header = if e.folded.is_empty() {
-            e.keeper.clone()
-        } else {
-            format!("{} \u{2192} {}", e.folded.join(" + "), e.keeper)
-        };
         let purged: Vec<String> = e.purged.iter().map(|m| to_string(&m.source)).collect();
         purged_total += purged.len();
         entries.push(ConsolidateEntryView {
-            header,
-            moved_count: e.moved.len(),
+            date: e.keeper[..5].to_owned(),
+            suffix: e.keeper[5..].trim().to_owned(),
+            sources: std::iter::once(e.keeper.clone())
+                .chain(e.folded.iter().cloned())
+                .collect(),
+            kept_count: e.kept_count,
             purged,
         });
     }
@@ -197,6 +211,7 @@ fn render_consolidate_done(outcome: &ConsolidationOutcome, purgatory: &Path) -> 
     let tpl = ConsolidateDoneTemplate {
         folded: outcome.folded_groups,
         moved: outcome.moved_files,
+        destinations: outcome.destinations.iter().map(|p| to_string(p)).collect(),
         purged: outcome.purged_files,
         purgatory: to_string(purgatory),
     };
